@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>t3-team-hub · 中心化团队协作中枢</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="auth-overlay" class="auth-overlay hidden">
+    <div class="auth-card">
+      <div class="brand-row">
+        <span class="brand-dot"></span>
+        <h1>t3-team-hub</h1>
+      </div>
+      <p class="muted">输入中心服务的 Bearer Token 以接入全局团队看板、交接链与文档库。</p>
+      <form id="auth-form">
+        <label for="token-input">Bearer Token</label>
+        <input id="token-input" type="password" placeholder="th_..." autocomplete="off" required />
+        <div id="auth-error" class="error-text hidden"></div>
+        <button type="submit" class="btn btn-primary full-width">连接 Team Hub</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-dot"></span>
+        <strong>t3-team-hub</strong>
+        <span id="auth-badge" class="pill pill-muted">未连接</span>
+      </div>
+      <div class="topbar-search">
+        <input id="global-search" type="search" placeholder="搜索跨项目文档、决策、交接单（回车检索）..." />
+      </div>
+      <div class="topbar-right">
+        <button id="btn-refresh" class="btn btn-ghost">刷新</button>
+        <button id="btn-logout" class="btn btn-ghost">切换 Token</button>
+      </div>
+    </header>
+
+    <div class="layout">
+      <aside class="sidebar">
+        <div class="nav-group">
+          <div class="nav-title">全局视图</div>
+          <button class="nav-item active" data-view="overview">总览 & 项目</button>
+          <button class="nav-item" data-view="handoffs">全部交接单</button>
+          <button class="nav-item" data-view="timeline">跨项目周报时间线</button>
+          <button class="nav-item" data-view="global-docs">全局规则 & 模板</button>
+          <button class="nav-item" data-view="leases">分支写租约 & 附件</button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-title">活跃小队</div>
+          <div id="sidebar-teams" class="nav-list"></div>
+        </div>
+      </aside>
+
+      <main id="main-content" class="main-content">
+        <div class="loading">正在加载中心库...</div>
+      </main>
+    </div>
+  </div>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title">详情</h3>
+        <button id="modal-close" class="btn btn-ghost">关闭</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

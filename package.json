@@ -1,0 +1,39 @@
+{
+  "name": "t3-team-hub",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "Centralized team collaboration hub (HTTP Server + Remote/Stdio MCP + CLI + Web UI + Skill) for cross-project, cross-worktree, and cross-device T3 Code AI teams.",
+  "bin": {
+    "teamhub": "dist/cli.js",
+    "t3-team-hub": "dist/cli.js"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "files": [
+    "dist/",
+    "public/",
+    "skill/",
+    "docs/",
+    "README.md",
+    "AGENTS.md"
+  ],
+  "scripts": {
+    "dev": "tsx src/cli.ts server",
+    "build": "tsc",
+    "start": "node dist/cli.js server",
+    "mcp": "node dist/cli.js mcp",
+    "check": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.26.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.0"
+  }
+}

@@ -1,0 +1,295 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { HubApiClient } from '../src/client/api-client.js';
+import { exportHubToDir, importLocalTeamDocs } from '../src/client/local-io.js';
+import { installSkill, uninstallSkill } from '../src/client/skill-installer.js';
+import { saveConfig } from '../src/config.js';
+import { HubService } from '../src/domain/hub-service.js';
+import { startHubHttpServer, type RunningHubServer } from '../src/server/http-server.js';
+
+describe('HTTP Server, Remote MCP, Stdio Proxy, Assets & Local Migration E2E', () => {
+  let tmpDir: string;
+  let hub: HubService;
+  let running: RunningHubServer;
+  const rwToken = 'th_test_readwrite_token';
+  const roToken = 'thr_test_readonly_token';
+
+  beforeEach(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 't3-team-hub-e2e-'));
+    hub = new HubService({
+      dbPath: path.join(tmpDir, 'server', 'teamhub.db'),
+      blobsDir: path.join(tmpDir, 'server', 'blobs'),
+      signingSecret: 'e2e-signing-secret',
+    });
+    running = await startHubHttpServer({
+      hub,
+      host: '127.0.0.1',
+      port: 0,
+      token: rwToken,
+      readonlyToken: roToken,
+    });
+  });
+
+  afterEach(async () => {
+    await running.close();
+    hub.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('serves health, Web UI shell, and enforces Bearer auth + readonly token', async () => {
+    const health = await fetch(`${running.url}/health`);
+    assert.equal(health.status, 200);
+    const healthJson = (await health.json()) as { ok: boolean };
+    assert.equal(healthJson.ok, true);
+
+    const ui = await fetch(`${running.url}/`);
+    assert.equal(ui.status, 200);
+    const html = await ui.text();
+    assert.match(html, /t3-team-hub/);
+
+    // Missing token -> 401
+    const unauth = await fetch(`${running.url}/api/v1/info`);
+    assert.equal(unauth.status, 401);
+
+    // Readonly token -> GET ok, POST forbidden
+    const roGet = await fetch(`${running.url}/api/v1/info`, {
+      headers: { Authorization: `Bearer ${roToken}` },
+    });
+    assert.equal(roGet.status, 200);
+    const roPost = await fetch(`${running.url}/api/v1/projects`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${roToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slug: 'blocked-project' }),
+    });
+    assert.equal(roPost.status, 403);
+  });
+
+  it('connects via official Streamable HTTP MCP Client (readwrite + readonly) and signed big-file transfer', async () => {
+    const client = new Client({ name: 'test-http-client', version: '1.0.0' });
+    const transport = new StreamableHTTPClientTransport(new URL(`${running.url}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${rwToken}` } },
+    });
+    await client.connect(transport);
+
+    const tools = await client.listTools();
+    assert.ok(tools.tools.some((t) => t.name === 'handoff_create'));
+    assert.ok(tools.tools.some((t) => t.name === 'member_rotate'));
+    assert.ok(tools.tools.some((t) => t.name === 'role_restructure'));
+    assert.ok(tools.tools.some((t) => t.name === 'asset_inspect'));
+    assert.ok(tools.tools.some((t) => t.name === 'timeline_query'));
+
+    // Create project, team, member, and handoff over Remote HTTP MCP
+    await client.callTool({ name: 'project_upsert', arguments: { slug: 'acme-web', name: 'Acme Web 平台' } });
+    await client.callTool({
+      name: 'team_upsert',
+      arguments: { slug: 'acme-web/release-a', projectSlugs: ['acme-web'], defaultBranch: 'release-a' },
+    });
+    await client.callTool({
+      name: 'member_upsert',
+      arguments: {
+        teamSlug: 'acme-web/release-a',
+        roleKey: 'lead',
+        binding: { environmentId: 'env-1', deviceLabel: '主力机', threadId: 'th-release-a-lead' },
+      },
+    });
+
+    const hCreate = await client.callTool({
+      name: 'handoff_create',
+      arguments: {
+        type: '待审',
+        fromTeamSlug: 'acme-web/release-a',
+        fromRoleKey: 'assistant',
+        toTeamSlug: 'acme-web/release-a',
+        toRoleKey: 'lead',
+        summary: '验证 MCP Remote 创建交接单',
+        body: '# 正文\n- 检查项 A 通过',
+      },
+    });
+    const hCreateJson = JSON.parse((hCreate.content as Array<{ text: string }>)[0]!.text) as {
+      handoff: { id: string; uri: string };
+      notification: { threadId: string; message: string };
+    };
+    assert.equal(hCreateJson.handoff.id, 'H-0001');
+    assert.equal(hCreateJson.notification.threadId, 'th-release-a-lead');
+    assert.match(hCreateJson.notification.message, /hub:\/\/handoff\/H-0001/);
+
+    // Request short-lived signed upload URL via MCP, upload CSV WITHOUT master token!
+    const ulRes = await client.callTool({
+      name: 'asset_inspect',
+      arguments: { action: 'create_upload_url', handoffId: 'H-0001' },
+    });
+    const ulJson = JSON.parse((ulRes.content as Array<{ text: string }>)[0]!.text) as { uploadUrl: string };
+    assert.match(ulJson.uploadUrl, /\/ul\//);
+
+    const csvContent = [
+      'station_id,metric,value,status',
+      'S001,NO,12.4,ok',
+      'S002,SO2,89.7,ALERT_HIGH',
+      'S003,O3,31.2,ok',
+    ].join('\n');
+    const uploadHttp = await fetch(ulJson.uploadUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/csv',
+        'X-Filename': encodeURIComponent('metrics_dec.csv'),
+        'X-Summary': encodeURIComponent('12月质控指标样本'),
+      },
+      body: csvContent,
+    });
+    assert.equal(uploadHttp.status, 201);
+    const uploaded = (await uploadHttp.json()) as { asset: { id: string } };
+    assert.equal(uploaded.asset.id, 'A-0001');
+
+    // Preview CSV via MCP (headers + rows + signed downloadUrl)
+    const prevRes = await client.callTool({
+      name: 'asset_inspect',
+      arguments: { action: 'preview', id: 'A-0001' },
+    });
+    const prevJson = JSON.parse((prevRes.content as Array<{ text: string }>)[0]!.text) as {
+      preview: { kind: string; csv: { headers: string[]; sampleRows: string[][] } };
+      downloadUrl: string;
+    };
+    assert.equal(prevJson.preview.kind, 'csv');
+    assert.deepEqual(prevJson.preview.csv.headers, ['station_id', 'metric', 'value', 'status']);
+    assert.equal(prevJson.preview.csv.sampleRows.length, 3);
+
+    // Download via short-lived signed URL (no Bearer header required) and verify exact bytes
+    const dlHttp = await fetch(prevJson.downloadUrl);
+    assert.equal(dlHttp.status, 200);
+    assert.equal(await dlHttp.text(), csvContent);
+
+    await client.close();
+
+    // Readonly MCP client cannot write
+    const roClient = new Client({ name: 'test-ro-client', version: '1.0.0' });
+    const roTransport = new StreamableHTTPClientTransport(new URL(`${running.url}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${roToken}` } },
+    });
+    await roClient.connect(roTransport);
+    const roWrite = await roClient.callTool({ name: 'project_upsert', arguments: { slug: 'should-fail' } });
+    assert.equal(roWrite.isError, true);
+    assert.match((roWrite.content as Array<{ text: string }>)[0]!.text, /READONLY_TOKEN/);
+    await roClient.close();
+  });
+
+  it('connects via stdio MCP proxy (dist/cli.js mcp) with local cache upload & fetch', async () => {
+    const clientHome = path.join(tmpDir, 'client-home');
+    saveConfig(
+      {
+        defaultProfile: 'test-remote',
+        profiles: {
+          'test-remote': { url: running.url, token: rwToken },
+        },
+      },
+      clientHome,
+    );
+
+    const localDataPath = path.join(tmpDir, 'raw_data.json');
+    const payload = JSON.stringify({ rows: [1, 2, 3], tag: 'stdio-e2e' });
+    fs.writeFileSync(localDataPath, payload, 'utf8');
+
+    const stdioTransport = new StdioClientTransport({
+      command: process.execPath,
+      args: [path.resolve('dist/cli.js'), 'mcp', '-p', 'test-remote', '--data', clientHome],
+    });
+    const stdioClient = new Client({ name: 'test-stdio-client', version: '1.0.0' });
+    await stdioClient.connect(stdioTransport);
+
+    try {
+      const list = await stdioClient.listTools();
+      assert.ok(list.tools.some((t) => t.name === 'hub_info'));
+      assert.ok(list.tools.some((t) => t.name === 'asset_upload_local'));
+      assert.ok(list.tools.some((t) => t.name === 'asset_fetch_local'));
+
+      const up = await stdioClient.callTool({
+        name: 'asset_upload_local',
+        arguments: { filePath: localDataPath, summary: 'stdio uploaded json' },
+      });
+      const upJson = JSON.parse((up.content as Array<{ text: string }>)[0]!.text) as { asset: { id: string } };
+      assert.equal(upJson.asset.id, 'A-0001');
+
+      const fetched = await stdioClient.callTool({
+        name: 'asset_fetch_local',
+        arguments: { ref: 'A-0001' },
+      });
+      const fetchJson = JSON.parse((fetched.content as Array<{ text: string }>)[0]!.text) as {
+        localPath: string;
+        sizeBytes: number;
+      };
+      assert.ok(fetchJson.localPath.includes(path.join('cache', 'test-remote')));
+      assert.equal(fs.readFileSync(fetchJson.localPath, 'utf8'), payload);
+    } finally {
+      await stdioClient.close();
+    }
+  });
+
+  it('imports existing local temp/team_docs/ and exports clean Markdown archive + skill installer', async () => {
+    const mockLocal = path.join(tmpDir, 'mock-team-docs');
+    fs.mkdirSync(path.join(mockLocal, 'roles'), { recursive: true });
+    fs.mkdirSync(path.join(mockLocal, 'handoff'), { recursive: true });
+    fs.mkdirSync(path.join(mockLocal, 'knowledge'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(mockLocal, 'README.md'),
+      `# 临时二人小队总览（release-a）\n\n| 角色 | 对话 ID | 对话链接 |\n| --- | --- | --- |\n| 主负责 | \`11111111-2222-3333-4444-555555555555\` | [发布线主负责](t3-thread://v2/env-win-1/11111111-2222-3333-4444-555555555555) |\n| 助理 | \`mcp:launch:demo-assistant-0001\` | [发布线助理](t3-thread://v2/env-win-1/mcp:launch:demo-assistant-0001) |\n`,
+      'utf8',
+    );
+    fs.writeFileSync(path.join(mockLocal, 'decisions.md'), '# 决策\n- 移除 /legacy-auth 前缀', 'utf8');
+    fs.writeFileSync(path.join(mockLocal, 'roles', 'common-rules.md'), '# 共同规则\n- 不改业务代码', 'utf8');
+    fs.writeFileSync(path.join(mockLocal, 'knowledge', 'deploy.md'), '# 部署手册\n- 容器端口 8080', 'utf8');
+    fs.writeFileSync(
+      path.join(mockLocal, 'handoff', '20261203-0906-lead-to-assistant-sso-review.md'),
+      '# SSO 首轮审查\n请检查回调页 state 校验',
+      'utf8',
+    );
+
+    const apiClient = new HubApiClient({
+      baseUrl: running.url,
+      token: rwToken,
+      profileName: 'local',
+      homeDir: path.join(tmpDir, 'home'),
+    });
+
+    const imported = await importLocalTeamDocs(apiClient, {
+      localDir: mockLocal,
+      projectSlug: 'acme-web',
+      teamSlug: 'acme-web/release-a',
+      branch: 'release-a',
+    });
+    assert.equal(imported.detectedMembers.length, 2);
+    assert.equal(imported.importedHandoffs.length, 1);
+    assert.ok(imported.importedDocs.includes('decisions/main'));
+    assert.ok(imported.importedDocs.includes('project:knowledge/deploy'));
+
+    // Fetch handoff to local cache
+    const fetchedH = await apiClient.fetchToLocal('H-0001');
+    assert.ok(fs.existsSync(fetchedH.localPath));
+    assert.match(fs.readFileSync(fetchedH.localPath, 'utf8'), /SSO 首轮审查/);
+
+    // Export full archive
+    const exportDir = path.join(tmpDir, 'exported');
+    const exp = await exportHubToDir(apiClient, { outDir: exportDir, projectSlug: 'acme-web' });
+    assert.ok(exp.filesWritten.some((f) => f.includes('H-0001.md')));
+    assert.ok(exp.filesWritten.some((f) => f.includes('deploy.md')));
+
+    // Skill installer & uninstaller in isolated fake home
+    const fakeHome = path.join(tmpDir, 'fake-home');
+    const inst = installSkill('agents', { homeDir: fakeHome });
+    assert.equal(inst.installedTo.length, 1);
+    const installedSkillMd = path.join(inst.installedTo[0]!, 'SKILL.md');
+    assert.ok(fs.existsSync(installedSkillMd));
+    const hashBefore = crypto.createHash('sha256').update(fs.readFileSync(installedSkillMd)).digest('hex');
+    assert.ok(hashBefore.length === 64);
+
+    const uninst = uninstallSkill('agents', { homeDir: fakeHome });
+    assert.equal(uninst.removedFrom.length, 1);
+    assert.equal(fs.existsSync(installedSkillMd), false);
+  });
+});
