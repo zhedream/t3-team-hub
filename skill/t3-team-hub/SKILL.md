@@ -1,6 +1,6 @@
 ---
 name: t3-team-hub
-description: 基于 t3-team-hub 中心化协作服务在 T3 Code 中建队、跨项目/跨 worktree/跨设备交接、岗位换班接棒、角色合并拆分、临时工接入、大文档渐进读取、大数据附件流转与跨项目周报汇总。不落盘本地 temp/team_docs/。
+description: 基于 t3-team-hub 中心化协作服务在 T3 Code 中建队、跨项目/跨 worktree/跨设备交接、岗位换班接棒、角色合并拆分、临时工接入、大文档渐进读取、大数据附件流转、跨项目周报汇总，以及 teamhub CLI 服务常驻、备份恢复与多库合并运维。不落盘本地 temp/team_docs/。
 ---
 
 # t3-team-hub 中心化团队协作协议
@@ -64,3 +64,8 @@ description: 基于 t3-team-hub 中心化协作服务在 T3 Code 中建队、跨
 
 - 汇总多项目周报或复盘时，直接调用 `timeline_query(from="YYYY-MM-DD", until="YYYY-MM-DD")` 获取按项目分组的交接闭环、决策与知识更新；跨项目找历史决策或经验用 `hub_search`。
 - 严禁在任何文档或附件中写入明文密码、Token、私钥或生产敏感凭据。
+
+## 8. 按需查阅参考文档（Progressive Disclosure）
+
+- **启动消息模板、接棒单正文骨架、多 Hub 切换**：按需读取 [交接与重组协议](references/protocols.md)。
+- **`teamhub` CLI 运维、后台常驻、Token/OAuth、大文件 `upload/fetch`、旧本地导入导出、热备份/恢复、离线 `inspect` 与多库 `merge-db`**：按需读取 [CLI 运维与迁移参考](references/cli-ops.md)，不要在未读参考前凭猜测拼参数，且执行 `restore` / `merge-db` 严禁跳过人工核对或直接覆盖运行中的服务库。
