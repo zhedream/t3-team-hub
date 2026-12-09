@@ -6,6 +6,8 @@ import {
   getBlobsDir,
   getDbPath,
   getHomeDir,
+  getServerLogPaths,
+  listLanIpv4Addresses,
   loadConfig,
   readRuntimeInfo,
   removeRuntimeInfo,
@@ -13,6 +15,13 @@ import {
   saveConfig,
   writeRuntimeInfo,
 } from './config.js';
+import {
+  checkServiceHealthy,
+  openBrowserUrl,
+  readTail,
+  startDaemon,
+  stopDaemon,
+} from './daemon.js';
 import { HubApiClient } from './client/api-client.js';
 import { exportHubToDir, importLocalTeamDocs } from './client/local-io.js';
 import { installSkill, uninstallSkill, type SkillTargetAgent } from './client/skill-installer.js';
@@ -80,9 +89,13 @@ function printHelp(): void {
   console.log(`t3-team-hub (CLI: teamhub / t3-team-hub)
 
 用法:
-  teamhub server [--host 127.0.0.1] [--port 43210] [--data <dir>] [--token <tok>] [--readonly-token <tok>]
-  teamhub status [--data <dir>]
-  teamhub stop [--data <dir>]
+  teamhub start [--host 0.0.0.0] [--port 43210] [--open] [--show-token]   后台无黑窗常驻启动（已启动则直接复用）
+  teamhub restart [--host ...] [--port ...]                               重启后台服务
+  teamhub stop [--data <dir>]                                             停止后台服务
+  teamhub status [--data <dir>]                                           查看服务运行状态与健康检查
+  teamhub logs [--lines 50] [--data <dir>]                                查看后台服务日志
+  teamhub open [--data <dir>]                                             用默认浏览器一键免输 Token 打开 Web 看板
+  teamhub server [--daemon] [--host 127.0.0.1] [--port 43210] [--data <dir>] [--token <tok>] [--readonly-token <tok>]
   teamhub token [--rotate] [--readonly] [--data <dir>]
 
   teamhub profile list
@@ -113,7 +126,55 @@ function makeClient(flags: Record<string, string | boolean>): HubApiClient {
   return new HubApiClient({ baseUrl: profile.url, token: profile.token, profileName: name, homeDir });
 }
 
+function printLanHints(host: string, port: number): void {
+  if (host === '0.0.0.0') {
+    const ips = listLanIpv4Addresses();
+    if (ips.length > 0) {
+      console.log(`  局域网MCP : ${ips.map((ip) => `http://${ip}:${port}/mcp`).join(' | ')}`);
+    }
+  }
+}
+
+async function cmdStart(flags: Record<string, string | boolean>): Promise<void> {
+  const homeDir = strFlag(flags, 'data');
+  const host = strFlag(flags, 'host');
+  const portRaw = strFlag(flags, 'port');
+  const port = portRaw !== undefined ? Number(portRaw) : undefined;
+  const token = strFlag(flags, 'token');
+  const readonlyToken = strFlag(flags, 'readonly-token');
+
+  const { runtime, reused, logs } = await startDaemon({
+    homeDir,
+    host,
+    port,
+    token,
+    readonlyToken,
+  });
+  const { server: cfg } = ensureServerConfig({ homeDir });
+
+  console.log(reused ? `t3-team-hub 后台服务已在运行（已复用）` : `t3-team-hub 后台服务已启动`);
+  console.log(`  PID       : ${runtime.pid}`);
+  console.log(`  监听地址  : ${runtime.host}:${runtime.port}`);
+  console.log(`  Web 看板  : ${runtime.url}/`);
+  console.log(`  Remote MCP: ${runtime.url}/mcp`);
+  printLanHints(runtime.host, runtime.port);
+  console.log(`  数据目录  : ${runtime.dataDir}`);
+  console.log(`  日志文件  : ${logs.stdout}`);
+  if (boolFlag(flags, 'show-token')) {
+    console.log(`  主 Token  : ${cfg.token}`);
+    if (cfg.readonlyToken) console.log(`  只读Token : ${cfg.readonlyToken}`);
+  }
+  if (boolFlag(flags, 'open')) {
+    await openBrowserUrl(`${runtime.url}/?token=${encodeURIComponent(cfg.token)}`);
+  }
+}
+
 async function cmdServer(flags: Record<string, string | boolean>): Promise<void> {
+  if (boolFlag(flags, 'daemon') && !boolFlag(flags, 'foreground')) {
+    await cmdStart(flags);
+    return;
+  }
+
   const homeDir = strFlag(flags, 'data');
   const host = strFlag(flags, 'host');
   const portRaw = strFlag(flags, 'port');
@@ -160,6 +221,7 @@ async function cmdServer(flags: Record<string, string | boolean>): Promise<void>
   console.log(`  监听地址 : ${running.host}:${running.port}`);
   console.log(`  Web 看板 : ${running.url}/`);
   console.log(`  Remote MCP: ${running.url}/mcp`);
+  printLanHints(running.host, running.port);
   console.log(`  数据目录 : ${getHomeDir(homeDir)}`);
   if (created || boolFlag(flags, 'show-token')) {
     console.log(`  主 Token : ${cfg.token}`);
@@ -182,34 +244,42 @@ async function cmdStatus(flags: Record<string, string | boolean>): Promise<void>
   const homeDir = strFlag(flags, 'data');
   const rt = readRuntimeInfo(homeDir);
   if (!rt) {
-    console.log('未检测到本地运行中的 t3-team-hub 服务。');
+    console.log(JSON.stringify({ running: false }, null, 2));
     return;
   }
-  let healthy = false;
-  try {
-    const res = await fetch(`${rt.url}/health`);
-    healthy = res.ok;
-  } catch {
-    healthy = false;
-  }
-  console.log(JSON.stringify({ ...rt, healthy }, null, 2));
+  const healthy = await checkServiceHealthy(rt.url);
+  const lan = rt.host === '0.0.0.0' ? listLanIpv4Addresses().map((ip) => `http://${ip}:${rt.port}`) : [];
+  console.log(JSON.stringify({ running: healthy, ...rt, healthy, lan }, null, 2));
 }
 
-function cmdStop(flags: Record<string, string | boolean>): void {
+async function cmdStop(flags: Record<string, string | boolean>): Promise<void> {
   const homeDir = strFlag(flags, 'data');
-  const rt = readRuntimeInfo(homeDir);
-  if (!rt) {
+  const res = await stopDaemon(homeDir);
+  if (!res.stopped) {
     console.log('未检测到运行中的本地服务。');
     return;
   }
-  try {
-    process.kill(rt.pid, 'SIGTERM');
-    removeRuntimeInfo(homeDir);
-    console.log(`已发送停止信号至 PID ${rt.pid} (${rt.url})。`);
-  } catch (err) {
-    removeRuntimeInfo(homeDir);
-    console.log(`进程 ${rt.pid} 已不存在，已清理 runtime.json。（${err instanceof Error ? err.message : String(err)}）`);
-  }
+  console.log(`已停止 t3-team-hub 服务 (PID ${res.pid}, ${res.url})。`);
+}
+
+function cmdLogs(flags: Record<string, string | boolean>): void {
+  const homeDir = strFlag(flags, 'data');
+  const lines = Number(strFlag(flags, 'lines') || '50');
+  const logs = getServerLogPaths(homeDir);
+  const outTail = readTail(logs.stdout, lines);
+  const errTail = readTail(logs.stderr, lines);
+  console.log(`=== stdout (${logs.stdout}) ===`);
+  console.log(outTail || '(空)');
+  console.log(`\n=== stderr (${logs.stderr}) ===`);
+  console.log(errTail || '(空)');
+}
+
+async function cmdOpen(flags: Record<string, string | boolean>): Promise<void> {
+  const homeDir = strFlag(flags, 'data');
+  const { runtime } = await startDaemon({ homeDir });
+  const { server: cfg } = ensureServerConfig({ homeDir });
+  await openBrowserUrl(`${runtime.url}/?token=${encodeURIComponent(cfg.token)}`);
+  console.log(`已在默认浏览器打开 Web 看板：${runtime.url}/`);
 }
 
 function cmdToken(flags: Record<string, string | boolean>): void {
@@ -294,6 +364,13 @@ async function main(): Promise<void> {
   }
 
   switch (cmd) {
+    case 'start':
+      await cmdStart(flags);
+      return;
+    case 'restart':
+      await cmdStop(flags);
+      await cmdStart(flags);
+      return;
     case 'server':
       await cmdServer(flags);
       return;
@@ -301,7 +378,13 @@ async function main(): Promise<void> {
       await cmdStatus(flags);
       return;
     case 'stop':
-      cmdStop(flags);
+      await cmdStop(flags);
+      return;
+    case 'logs':
+      cmdLogs(flags);
+      return;
+    case 'open':
+      await cmdOpen(flags);
       return;
     case 'token':
       cmdToken(flags);

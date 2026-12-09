@@ -12,6 +12,7 @@ import { exportHubToDir, importLocalTeamDocs } from '../src/client/local-io.js';
 import { installSkill, uninstallSkill } from '../src/client/skill-installer.js';
 import { saveConfig } from '../src/config.js';
 import { HubService } from '../src/domain/hub-service.js';
+import { startDaemon, stopDaemon } from '../src/daemon.js';
 import { startHubHttpServer, type RunningHubServer } from '../src/server/http-server.js';
 
 describe('HTTP Server, Remote MCP, Stdio Proxy, Assets & Local Migration E2E', () => {
@@ -291,5 +292,31 @@ describe('HTTP Server, Remote MCP, Stdio Proxy, Assets & Local Migration E2E', (
     const uninst = uninstallSkill('agents', { homeDir: fakeHome });
     assert.equal(uninst.removedFrom.length, 1);
     assert.equal(fs.existsSync(installedSkillMd), false);
+  });
+
+  it('starts, reuses, and stops detached background daemon cleanly', async () => {
+    const daemonHome = path.join(tmpDir, 'daemon-home');
+    const cliDist = path.resolve('dist/cli.js');
+    const started = await startDaemon({
+      homeDir: daemonHome,
+      host: '127.0.0.1',
+      port: 0,
+      cliEntryPath: cliDist,
+    });
+    assert.equal(started.reused, false);
+    assert.ok(started.runtime.pid > 0);
+
+    try {
+      const health = await fetch(`${started.runtime.url}/health`);
+      assert.equal(health.status, 200);
+
+      // Calling startDaemon again reuses the running process
+      const reused = await startDaemon({ homeDir: daemonHome, cliEntryPath: cliDist });
+      assert.equal(reused.reused, true);
+      assert.equal(reused.runtime.pid, started.runtime.pid);
+    } finally {
+      const stopped = await stopDaemon(daemonHome);
+      assert.equal(stopped.stopped, true);
+    }
   });
 });

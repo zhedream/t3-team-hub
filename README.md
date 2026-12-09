@@ -21,9 +21,20 @@
 ```powershell
 pnpm install
 pnpm build
+pnpm add -g link:.
 
-# 启动中心服务（本机默认 127.0.0.1:43210；跨局域网/云服务器加 --host 0.0.0.0）
-node dist/cli.js server --host 0.0.0.0 --port 43210 --show-token
+# 后台无黑窗常驻启动（推荐；已运行会自动复用；加 --open 自动打开浏览器看板）
+teamhub start --host 0.0.0.0 --port 43210 --show-token
+
+# 常用守护管理（Windows 也可直接双击仓库根目录 start.cmd / stop.cmd）
+teamhub status
+teamhub logs
+teamhub restart
+teamhub stop
+teamhub open
+
+# 前台运行（适用于 Docker / systemd / pm2 或调试）
+teamhub server --host 0.0.0.0 --port 43210
 ```
 
 首次启动会自动初始化 `~/.t3-team-hub/config.json` 与 `~/.t3-team-hub/server/teamhub.db` 并生成默认 Bearer Token。

@@ -58,6 +58,28 @@ export function getRuntimePath(homeDir?: string): string {
   return path.join(getServerDir(homeDir), 'runtime.json');
 }
 
+export function getServerLogPaths(homeDir?: string): { stdout: string; stderr: string } {
+  const dir = getServerDir(homeDir);
+  return {
+    stdout: path.join(dir, 'server.stdout.log'),
+    stderr: path.join(dir, 'server.stderr.log'),
+  };
+}
+
+export function listLanIpv4Addresses(): string[] {
+  const ifaces = os.networkInterfaces();
+  const result: string[] = [];
+  for (const entries of Object.values(ifaces)) {
+    if (!entries) continue;
+    for (const entry of entries) {
+      if (entry.family === 'IPv4' && !entry.internal) {
+        result.push(entry.address);
+      }
+    }
+  }
+  return Array.from(new Set(result));
+}
+
 export function getCacheDir(profileName: string, homeDir?: string): string {
   const safeProfile = profileName.replace(/[^a-zA-Z0-9._-]/g, '_');
   return path.join(getHomeDir(homeDir), 'cache', safeProfile);

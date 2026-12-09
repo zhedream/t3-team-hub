@@ -16,6 +16,8 @@
     "public/",
     "skill/",
     "docs/",
+    "start.cmd",
+    "stop.cmd",
     "README.md",
     "AGENTS.md"
   ],
