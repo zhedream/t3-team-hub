@@ -78,6 +78,20 @@ teamhub fetch H-0001
 teamhub import-local /path/to/acme-web/temp/team_docs --project acme-web --team acme-web/master --branch master
 teamhub export --out ./archive --project acme-web
 
+# 在线热备份 / 跨机恢复（支持目录或 .tar.gz 单包，恢复前自动保留旧库安全快照）
+teamhub backup --out ./hub-backup.tar.gz
+teamhub restore ./hub-backup.tar.gz
+
+# 纯离线只读检视任意 .db / 备份包 / 合并产物（不启动任何服务）
+teamhub inspect ./hub-backup.tar.gz
+
+# 多库合并（A + B + ... -> 独立新目录，绝不自动恢复；支持 --dry-run 对比预演与离线 preview.html 只读预览）
+teamhub merge-db ./backup-a ./backup-b --dry-run
+teamhub merge-db ./backup-a ./backup-b --out ./merged-preview --doc-strategy latest --open
+# 人工确认 merged-preview/preview.html 与 merge-report.md 无误后，再手动执行恢复：
+teamhub stop
+teamhub restore ./merged-preview
+
 # 终端速查
 teamhub teams
 teamhub handoffs --open

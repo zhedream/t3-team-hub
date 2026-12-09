@@ -25,6 +25,8 @@ import {
 import { HubApiClient } from './client/api-client.js';
 import { exportHubToDir, importLocalTeamDocs } from './client/local-io.js';
 import { installSkill, uninstallSkill, type SkillTargetAgent } from './client/skill-installer.js';
+import { createBackup, inspectBundleOffline, restoreBackup } from './db/backup.js';
+import { mergeDatabases, renderMergeReportMarkdown, type DocMergeStrategy } from './db/merge.js';
 import { HubService } from './domain/hub-service.js';
 import { runStdioMcpProxy } from './mcp-stdio.js';
 import { startHubHttpServer } from './server/http-server.js';
@@ -109,6 +111,12 @@ function printHelp(): void {
 
   teamhub import-local <dir> --project <slug> --team <slug> [--mode pair|full] [--branch <name>] [--dry-run]
   teamhub export --out <dir> [--project <slug>] [--team <slug>] [-p <profile>]
+
+  teamhub backup --out <dir|file.tar.gz> [--include-config] [--data <dir>]
+  teamhub restore <dir|file.tar.gz> [--with-config] [--force] [--data <dir>]
+  teamhub inspect <db|dir|file.tar.gz>                                    纯离线只读查看任意库/备份摘要（不起服务）
+  teamhub merge-db <src1> <src2> [src3...] [--out <newDir>] [--dry-run] [--doc-strategy latest|keep-first|side-by-side] [--open]
+                                                                          多库合并到独立目录 + 离线对比预览（绝不自动恢复）
 
   teamhub teams [-p <profile>]
   teamhub handoffs [--open] [--team <slug>] [-p <profile>]
@@ -451,6 +459,68 @@ async function main(): Promise<void> {
         teamSlug: strFlag(flags, 'team'),
       });
       console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    case 'backup': {
+      const outPath = strFlag(flags, 'out');
+      if (!outPath) throw new Error('用法: teamhub backup --out <dir|file.tar.gz> [--include-config] [--data <dir>]');
+      const res = createBackup({
+        homeDir: strFlag(flags, 'data'),
+        outPath,
+        includeConfig: boolFlag(flags, 'include-config'),
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    case 'restore': {
+      const sourcePath = positionals[1];
+      if (!sourcePath) throw new Error('用法: teamhub restore <backupDir|file.tar.gz> [--with-config] [--force] [--data <dir>]');
+      const res = await restoreBackup({
+        sourcePath,
+        homeDir: strFlag(flags, 'data'),
+        force: boolFlag(flags, 'force'),
+        withConfig: boolFlag(flags, 'with-config'),
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    case 'inspect': {
+      const sourcePath = positionals[1];
+      if (!sourcePath) throw new Error('用法: teamhub inspect <teamhub.db|backupDir|file.tar.gz>');
+      const report = inspectBundleOffline(sourcePath);
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    case 'merge-db': {
+      const sources = positionals.slice(1);
+      if (sources.length < 2) {
+        throw new Error(
+          '用法: teamhub merge-db <src1> <src2> [src3...] [--out <newDir>] [--dry-run] [--doc-strategy latest|keep-first|side-by-side] [--open]',
+        );
+      }
+      const dryRun = boolFlag(flags, 'dry-run');
+      const strategy = (strFlag(flags, 'doc-strategy') || 'latest') as DocMergeStrategy;
+      if (!['latest', 'keep-first', 'side-by-side'].includes(strategy)) {
+        throw new Error(`无效 --doc-strategy: ${strategy}（可选 latest | keep-first | side-by-side）`);
+      }
+      const report = mergeDatabases({
+        sources,
+        outDir: strFlag(flags, 'out'),
+        docStrategy: strategy,
+        dryRun,
+        homeDir: strFlag(flags, 'data'),
+      });
+      if (boolFlag(flags, 'json')) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(renderMergeReportMarkdown(report));
+        if (report.artifacts.previewHtmlPath) {
+          console.log(`离线只读预览页: ${report.artifacts.previewHtmlPath}`);
+        }
+      }
+      if (boolFlag(flags, 'open') && report.artifacts.previewHtmlPath) {
+        await openBrowserUrl(report.artifacts.previewHtmlPath);
+      }
       return;
     }
     case 'teams': {

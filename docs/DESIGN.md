@@ -226,6 +226,10 @@
 - `teamhub fetch <A-0001 | H-0001 | hub://...> [--out <path>] [-p <profile>]`
 - `teamhub import-local <localTeamDocsDir> --project <slug> --team <slug> [-p <profile>]`
 - `teamhub export --out <dir> [--project <slug>] [--team <slug>] [-p <profile>]`
+- `teamhub backup --out <dir|file.tar.gz> [--include-config] [--data <dir>]`（SQLite `VACUUM INTO` 在线热备份 + `blobs/` + `manifest.json` 校验）
+- `teamhub restore <dir|file.tar.gz> [--with-config] [--force] [--data <dir>]`（校验完整性 + 恢复前自动留 `server.pre-restore-*` 安全快照）
+- `teamhub inspect <db|dir|file.tar.gz>`（纯离线只读查看任意库/备份/合并产物，不起服务）
+- `teamhub merge-db <src1> <src2> [src3...] [--out <newDir>] [--dry-run] [--doc-strategy latest|keep-first|side-by-side] [--open]`（多库顺序合并到独立新目录，保留 `<src1>` 短号并重映射其余库短号与正文 URI 引用，产出 `merge-report.json` / `merge-report.md` 与零服务单文件离线只读预览页 `preview.html`，绝不自动恢复线上库）
 - `teamhub install-skill [--agent antigravity|codex|claude|all]` / `uninstall-skill`
 - `teamhub teams` / `teamhub handoffs [--open]` / `teamhub timeline --from <date> [--to <date>]`
 
