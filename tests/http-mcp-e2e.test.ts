@@ -9,7 +9,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { HubApiClient } from '../src/client/api-client.js';
 import { exportHubToDir, importLocalTeamDocs } from '../src/client/local-io.js';
-import { installSkill, uninstallSkill } from '../src/client/skill-installer.js';
+import { getSkillInstallStatus, installSkill, uninstallSkill } from '../src/client/skill-installer.js';
 import { saveConfig } from '../src/config.js';
 import { HubService } from '../src/domain/hub-service.js';
 import { startDaemon, stopDaemon } from '../src/daemon.js';
@@ -280,18 +280,44 @@ describe('HTTP Server, Remote MCP, Stdio Proxy, Assets & Local Migration E2E', (
     assert.ok(exp.filesWritten.some((f) => f.includes('H-0001.md')));
     assert.ok(exp.filesWritten.some((f) => f.includes('deploy.md')));
 
-    // Skill installer & uninstaller in isolated fake home
-    const fakeHome = path.join(tmpDir, 'fake-home');
-    const inst = installSkill('agents', { homeDir: fakeHome });
-    assert.equal(inst.installedTo.length, 1);
-    const installedSkillMd = path.join(inst.installedTo[0]!, 'SKILL.md');
-    assert.ok(fs.existsSync(installedSkillMd));
-    const hashBefore = crypto.createHash('sha256').update(fs.readFileSync(installedSkillMd)).digest('hex');
-    assert.ok(hashBefore.length === 64);
+    // Skill installer (default symlink/junction to ~/.agents + custom dir + reverse status query + safe uninstall)
+    const fakeUserHome = path.join(tmpDir, 'fake-user-home');
+    const fakeHubHome = path.join(tmpDir, 'fake-hub-home');
+    const customSkillsDir = path.join(tmpDir, 'custom-agent-skills');
 
-    const uninst = uninstallSkill('agents', { homeDir: fakeHome });
-    assert.equal(uninst.removedFrom.length, 1);
-    assert.equal(fs.existsSync(installedSkillMd), false);
+    const instDefault = installSkill('agents', { userHome: fakeUserHome, hubHomeDir: fakeHubHome });
+    assert.equal(instDefault.mode, 'link');
+    assert.equal(instDefault.installed.length, 1);
+    const installedPath = instDefault.installed[0]!.path;
+    assert.ok(installedPath.endsWith(path.join('.agents', 'skills', 't3-team-hub')));
+    assert.equal(fs.lstatSync(installedPath).isSymbolicLink(), true);
+    const installedSkillMd = path.join(installedPath, 'SKILL.md');
+    assert.ok(fs.existsSync(installedSkillMd));
+    assert.ok(fs.existsSync(path.join(installedPath, 'references', 'cli-ops.md')));
+    const hashBefore = crypto.createHash('sha256').update(fs.readFileSync(installedSkillMd)).digest('hex');
+    assert.equal(hashBefore.length, 64);
+
+    // Also install into a custom directory & cursor copy
+    installSkill('agents', { userHome: fakeUserHome, hubHomeDir: fakeHubHome, customDir: customSkillsDir });
+    installSkill('cursor', { userHome: fakeUserHome, hubHomeDir: fakeHubHome, mode: 'copy' });
+
+    // Reverse lookup finds all 3 locations with accurate states!
+    const status = getSkillInstallStatus({ userHome: fakeUserHome, hubHomeDir: fakeHubHome });
+    assert.equal(status.installs.length, 3);
+    assert.ok(status.installs.some((s) => s.agent === 'agents' && s.state === 'linked' && s.pointsToCurrentSource));
+    assert.ok(status.installs.some((s) => s.agent === 'custom' && s.state === 'linked' && s.pointsToCurrentSource));
+    assert.ok(status.installs.some((s) => s.agent === 'cursor' && s.state === 'copied'));
+
+    // Uninstall all-installed removes ONLY links/copies and NEVER deletes repo source!
+    const uninst = uninstallSkill('agents', {
+      userHome: fakeUserHome,
+      hubHomeDir: fakeHubHome,
+      allInstalled: true,
+    });
+    assert.equal(uninst.removed.length, 3);
+    assert.equal(fs.existsSync(installedPath), false);
+    assert.ok(fs.existsSync(path.join(instDefault.source, 'SKILL.md')));
+    assert.equal(getSkillInstallStatus({ userHome: fakeUserHome, hubHomeDir: fakeHubHome }).installs.length, 0);
   });
 
   it('starts, reuses, and stops detached background daemon cleanly', async () => {

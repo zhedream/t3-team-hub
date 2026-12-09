@@ -2,34 +2,115 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ensureDir } from '../config.js';
+import { ensureDir, getHomeDir } from '../config.js';
 
-export type SkillTargetAgent = 'agents' | 'codex' | 'claude' | 'cc-switch' | 'all';
+export type KnownSkillAgent = 'agents' | 'codex' | 'claude' | 'cursor' | 'gemini' | 'cc-switch';
+export type SkillTargetAgent = KnownSkillAgent | 'all';
+export type SkillInstallMode = 'link' | 'copy';
+
+export interface SkillRegistryEntry {
+  path: string;
+  agent: string;
+  mode: SkillInstallMode;
+  source: string;
+  installedAt: string;
+}
+
+export interface SkillInstallStatusItem {
+  path: string;
+  agent: string;
+  registered: boolean;
+  state: 'linked' | 'linked_other' | 'broken_link' | 'copied' | 'missing';
+  linkTarget: string | null;
+  pointsToCurrentSource: boolean;
+  installedAt: string | null;
+}
 
 const PACKAGE_SKILL_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../../skill/t3-team-hub',
 );
 
-export function resolveSkillTargetDirs(agent: SkillTargetAgent, homeOverride?: string): string[] {
-  const home = homeOverride || os.homedir();
-  const map: Record<Exclude<SkillTargetAgent, 'all'>, string> = {
-    agents: path.join(home, '.agents', 'skills', 't3-team-hub'),
-    codex: path.join(home, '.codex', 'skills', 't3-team-hub'),
-    claude: path.join(home, '.claude', 'skills', 't3-team-hub'),
-    'cc-switch': path.join(home, '.cc-switch', 'skills', 't3-team-hub'),
-  };
+const ALL_KNOWN_AGENTS: KnownSkillAgent[] = [
+  'agents',
+  'codex',
+  'claude',
+  'cursor',
+  'gemini',
+  'cc-switch',
+];
+
+function getRegistryPath(hubHomeDir?: string): string {
+  return path.join(getHomeDir(hubHomeDir), 'skill-installs.json');
+}
+
+function loadRegistry(hubHomeDir?: string): SkillRegistryEntry[] {
+  const p = getRegistryPath(hubHomeDir);
+  if (!fs.existsSync(p)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as { installs?: SkillRegistryEntry[] };
+    return Array.isArray(parsed.installs) ? parsed.installs : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveRegistry(entries: SkillRegistryEntry[], hubHomeDir?: string): void {
+  const p = getRegistryPath(hubHomeDir);
+  ensureDir(path.dirname(p));
+  fs.writeFileSync(p, JSON.stringify({ installs: entries }, null, 2) + '\n', 'utf8');
+}
+
+function normPathKey(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function getKnownAgentSkillDir(agent: KnownSkillAgent, userHome?: string): string {
+  const home = userHome || os.homedir();
+  switch (agent) {
+    case 'agents':
+      return path.join(home, '.agents', 'skills', 't3-team-hub');
+    case 'codex':
+      return path.join(home, '.codex', 'skills', 't3-team-hub');
+    case 'claude':
+      return path.join(home, '.claude', 'skills', 't3-team-hub');
+    case 'cursor':
+      return path.join(home, '.cursor', 'skills', 't3-team-hub');
+    case 'gemini':
+      return path.join(home, '.gemini', 'config', 'skills', 't3-team-hub');
+    case 'cc-switch':
+      return path.join(home, '.cc-switch', 'skills', 't3-team-hub');
+  }
+}
+
+export function resolveSkillTargets(
+  agent: SkillTargetAgent = 'agents',
+  opts: { userHome?: string; customDir?: string } = {},
+): Array<{ agent: string; targetPath: string }> {
+  if (opts.customDir) {
+    const abs = path.resolve(opts.customDir);
+    const targetPath = path.basename(abs).toLowerCase() === 't3-team-hub' ? abs : path.join(abs, 't3-team-hub');
+    return [{ agent: 'custom', targetPath }];
+  }
+
   if (agent === 'all') {
-    const dirs: string[] = [map.agents];
-    for (const key of ['codex', 'claude', 'cc-switch'] as const) {
-      const parentRoot = path.dirname(path.dirname(map[key]));
-      if (fs.existsSync(parentRoot)) {
-        dirs.push(map[key]);
+    const out: Array<{ agent: string; targetPath: string }> = [
+      { agent: 'agents', targetPath: getKnownAgentSkillDir('agents', opts.userHome) },
+    ];
+    for (const key of ALL_KNOWN_AGENTS) {
+      if (key === 'agents') continue;
+      const targetPath = getKnownAgentSkillDir(key, opts.userHome);
+      // Detect if the agent's root config dir exists (e.g. ~/.codex, ~/.claude, ~/.cursor, ~/.gemini, ~/.cc-switch)
+      const rootDir = key === 'gemini' ? path.dirname(path.dirname(path.dirname(targetPath))) : path.dirname(path.dirname(targetPath));
+      if (fs.existsSync(rootDir)) {
+        out.push({ agent: key, targetPath });
       }
     }
-    return dirs;
+    return out;
   }
-  return [map[agent]];
+
+  return [{ agent, targetPath: getKnownAgentSkillDir(agent, opts.userHome) }];
 }
 
 function copyDirRecursive(src: string, dst: string): void {
@@ -45,32 +126,208 @@ function copyDirRecursive(src: string, dst: string): void {
   }
 }
 
+function safeRemovePathOrLink(targetPath: string): boolean {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(targetPath);
+  } catch {
+    return false;
+  }
+  if (stat.isSymbolicLink()) {
+    // Unlink ONLY the symlink/junction itself — NEVER touch source files!
+    try {
+      fs.unlinkSync(targetPath);
+    } catch {
+      fs.rmdirSync(targetPath);
+    }
+    return true;
+  }
+  fs.rmSync(targetPath, { recursive: true, force: true });
+  return true;
+}
+
 export function installSkill(
-  agent: SkillTargetAgent = 'all',
-  opts: { homeDir?: string; sourceDir?: string } = {},
-): { installedTo: string[] } {
-  const src = opts.sourceDir || PACKAGE_SKILL_DIR;
+  agent: SkillTargetAgent = 'agents',
+  opts: {
+    userHome?: string;
+    hubHomeDir?: string;
+    sourceDir?: string;
+    customDir?: string;
+    mode?: SkillInstallMode;
+  } = {},
+): {
+  mode: SkillInstallMode;
+  source: string;
+  installed: Array<{ agent: string; path: string; mode: SkillInstallMode }>;
+} {
+  const src = path.resolve(opts.sourceDir || PACKAGE_SKILL_DIR);
   if (!fs.existsSync(src)) {
     throw new Error(`Skill source directory not found: ${src}`);
   }
-  const targets = resolveSkillTargetDirs(agent, opts.homeDir);
-  for (const dst of targets) {
-    copyDirRecursive(src, dst);
+  const mode: SkillInstallMode = opts.mode || 'link';
+  const targets = resolveSkillTargets(agent, { userHome: opts.userHome, customDir: opts.customDir });
+  const registry = loadRegistry(opts.hubHomeDir);
+  const byKey = new Map(registry.map((e) => [normPathKey(e.path), e]));
+  const ts = new Date().toISOString();
+  const installed: Array<{ agent: string; path: string; mode: SkillInstallMode }> = [];
+
+  for (const t of targets) {
+    ensureDir(path.dirname(t.targetPath));
+    safeRemovePathOrLink(t.targetPath);
+
+    if (mode === 'link') {
+      // On Windows, 'junction' works without Admin privileges and behaves identically to directory symlinks.
+      const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+      fs.symlinkSync(src, t.targetPath, linkType);
+    } else {
+      copyDirRecursive(src, t.targetPath);
+    }
+
+    byKey.set(normPathKey(t.targetPath), {
+      path: t.targetPath,
+      agent: t.agent,
+      mode,
+      source: src,
+      installedAt: ts,
+    });
+    installed.push({ agent: t.agent, path: t.targetPath, mode });
   }
-  return { installedTo: targets };
+
+  saveRegistry(Array.from(byKey.values()), opts.hubHomeDir);
+  return { mode, source: src, installed };
+}
+
+export function getSkillInstallStatus(
+  opts: { userHome?: string; hubHomeDir?: string; sourceDir?: string } = {},
+): {
+  currentSource: string;
+  registryPath: string;
+  installs: SkillInstallStatusItem[];
+} {
+  const currentSource = path.resolve(opts.sourceDir || PACKAGE_SKILL_DIR);
+  const normSource = normPathKey(currentSource);
+  const registry = loadRegistry(opts.hubHomeDir);
+
+  const candidates = new Map<string, { path: string; agent: string; reg?: SkillRegistryEntry }>();
+  for (const key of ALL_KNOWN_AGENTS) {
+    const p = getKnownAgentSkillDir(key, opts.userHome);
+    candidates.set(normPathKey(p), { path: p, agent: key });
+  }
+  for (const reg of registry) {
+    const k = normPathKey(reg.path);
+    const existing = candidates.get(k);
+    candidates.set(k, { path: reg.path, agent: existing?.agent || reg.agent, reg });
+  }
+
+  const installs: SkillInstallStatusItem[] = [];
+  for (const item of candidates.values()) {
+    let lstat: fs.Stats | null = null;
+    try {
+      lstat = fs.lstatSync(item.path);
+    } catch {
+      lstat = null;
+    }
+
+    if (!lstat) {
+      if (item.reg) {
+        installs.push({
+          path: item.path,
+          agent: item.agent,
+          registered: true,
+          state: 'missing',
+          linkTarget: null,
+          pointsToCurrentSource: false,
+          installedAt: item.reg.installedAt,
+        });
+      }
+      continue;
+    }
+
+    if (lstat.isSymbolicLink()) {
+      let rawTarget: string | null = null;
+      let resolvedTarget: string | null = null;
+      try {
+        rawTarget = fs.readlinkSync(item.path);
+        resolvedTarget = fs.realpathSync(item.path);
+      } catch {
+        resolvedTarget = null;
+      }
+
+      if (!resolvedTarget) {
+        installs.push({
+          path: item.path,
+          agent: item.agent,
+          registered: Boolean(item.reg),
+          state: 'broken_link',
+          linkTarget: rawTarget,
+          pointsToCurrentSource: false,
+          installedAt: item.reg?.installedAt ?? null,
+        });
+      } else {
+        const matches = normPathKey(resolvedTarget) === normSource;
+        installs.push({
+          path: item.path,
+          agent: item.agent,
+          registered: Boolean(item.reg),
+          state: matches ? 'linked' : 'linked_other',
+          linkTarget: resolvedTarget,
+          pointsToCurrentSource: matches,
+          installedAt: item.reg?.installedAt ?? null,
+        });
+      }
+      continue;
+    }
+
+    // Physical directory copy
+    installs.push({
+      path: item.path,
+      agent: item.agent,
+      registered: Boolean(item.reg),
+      state: 'copied',
+      linkTarget: null,
+      pointsToCurrentSource: false,
+      installedAt: item.reg?.installedAt ?? null,
+    });
+  }
+
+  return {
+    currentSource,
+    registryPath: getRegistryPath(opts.hubHomeDir),
+    installs,
+  };
 }
 
 export function uninstallSkill(
-  agent: SkillTargetAgent = 'all',
-  opts: { homeDir?: string } = {},
-): { removedFrom: string[] } {
-  const targets = resolveSkillTargetDirs(agent, opts.homeDir);
-  const removedFrom: string[] = [];
-  for (const dst of targets) {
-    if (fs.existsSync(dst)) {
-      fs.rmSync(dst, { recursive: true, force: true });
-      removedFrom.push(dst);
+  agent: SkillTargetAgent = 'agents',
+  opts: {
+    userHome?: string;
+    hubHomeDir?: string;
+    customDir?: string;
+    allInstalled?: boolean;
+  } = {},
+): { removed: string[] } {
+  const registry = loadRegistry(opts.hubHomeDir);
+  const targetsToRemove = new Map<string, string>();
+
+  if (opts.allInstalled) {
+    const status = getSkillInstallStatus({ userHome: opts.userHome, hubHomeDir: opts.hubHomeDir });
+    for (const s of status.installs) {
+      targetsToRemove.set(normPathKey(s.path), s.path);
+    }
+  } else {
+    for (const t of resolveSkillTargets(agent, { userHome: opts.userHome, customDir: opts.customDir })) {
+      targetsToRemove.set(normPathKey(t.targetPath), t.targetPath);
     }
   }
-  return { removedFrom };
+
+  const removed: string[] = [];
+  for (const targetPath of targetsToRemove.values()) {
+    if (safeRemovePathOrLink(targetPath)) {
+      removed.push(targetPath);
+    }
+  }
+
+  const remaining = registry.filter((e) => !targetsToRemove.has(normPathKey(e.path)));
+  saveRegistry(remaining, opts.hubHomeDir);
+  return { removed };
 }

@@ -125,12 +125,24 @@ teamhub inspect <teamhub.db | backupDir | backup.tar.gz | mergedDir>
 
 ---
 
-## 7. 终端速查与技能安装
+## 7. 终端速查与技能安装（默认软链 + 反向查询）
 
 ```powershell
 teamhub teams [-p <profile>]
 teamhub handoffs [--open] [--team <slug>] [-p <profile>]
 teamhub timeline --from 2026-12-07 --until 2026-12-11 [-p <profile>]
-teamhub install-skill --agent all       # 安装/同步 $t3-team-hub 到已检测到的 Agent 技能目录
-teamhub uninstall-skill --agent all
+
+# 默认软链（Windows 使用免管理员权限 Junction）到 ~/.agents/skills/t3-team-hub，仓库更新自动生效
+teamhub install-skill
+# 个别不支持 ~/.agents 的 Agent 或版本再按需指定安装（支持 codex|claude|cursor|gemini|cc-switch|all 或 --dir）
+teamhub install-skill --agent codex
+teamhub install-skill --dir D:\custom-agent\skills
+# 如确实需要独立副本而非软链，加 --copy
+
+# 反向查询：结合安装登记表 (~/.t3-team-hub/skill-installs.json) + 全标准目录实时扫描，列出所有安装位置与软链状态
+teamhub skill-status
+
+# 卸载（仅移除软链，绝不触碰仓库源码）
+teamhub uninstall-skill
+teamhub uninstall-skill --all-installed
 ```

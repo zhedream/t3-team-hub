@@ -97,8 +97,14 @@ teamhub teams
 teamhub handoffs --open
 teamhub timeline --from 2026-12-07 --until 2026-12-11
 
-# 安装独立技能 $t3-team-hub
-teamhub install-skill --agent all
+# 安装独立技能 $t3-team-hub（默认软链到 ~/.agents/skills/t3-team-hub，源码更新实时生效）
+teamhub install-skill
+# 个别不支持 ~/.agents 的 Agent 再按需指定：codex | claude | cursor | gemini | cc-switch | all 或 --dir <路径>
+teamhub install-skill --agent codex
+# 反向查询所有已安装位置、软链目标与有效状态
+teamhub skill-status
+# 卸载（仅移除软链，不删源码）
+teamhub uninstall-skill --all-installed
 ```
 
 ---

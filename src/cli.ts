@@ -24,7 +24,12 @@ import {
 } from './daemon.js';
 import { HubApiClient } from './client/api-client.js';
 import { exportHubToDir, importLocalTeamDocs } from './client/local-io.js';
-import { installSkill, uninstallSkill, type SkillTargetAgent } from './client/skill-installer.js';
+import {
+  getSkillInstallStatus,
+  installSkill,
+  uninstallSkill,
+  type SkillTargetAgent,
+} from './client/skill-installer.js';
 import { createBackup, inspectBundleOffline, restoreBackup } from './db/backup.js';
 import { mergeDatabases, renderMergeReportMarkdown, type DocMergeStrategy } from './db/merge.js';
 import { HubService } from './domain/hub-service.js';
@@ -122,8 +127,10 @@ function printHelp(): void {
   teamhub handoffs [--open] [--team <slug>] [-p <profile>]
   teamhub timeline [--from YYYY-MM-DD] [--until YYYY-MM-DD] [-p <profile>]
 
-  teamhub install-skill [--agent all|agents|codex|claude|cc-switch]
-  teamhub uninstall-skill [--agent all|agents|codex|claude|cc-switch]
+  teamhub install-skill [--agent agents|codex|claude|cursor|gemini|cc-switch|all] [--dir <path>] [--copy]
+                                                                          默认以软链方式安装到 ~/.agents/skills/t3-team-hub
+  teamhub skill-status                                                    反向查询所有已安装位置、软链目标与有效状态
+  teamhub uninstall-skill [--agent ... | --dir <path> | --all-installed]  卸载技能（仅删软链，不删仓库源码）
 `);
 }
 
@@ -551,14 +558,28 @@ async function main(): Promise<void> {
       return;
     }
     case 'install-skill': {
-      const agent = (strFlag(flags, 'agent') || 'all') as SkillTargetAgent;
-      const res = installSkill(agent);
+      const agent = (strFlag(flags, 'agent') || 'agents') as SkillTargetAgent;
+      const res = installSkill(agent, {
+        hubHomeDir: strFlag(flags, 'data'),
+        customDir: strFlag(flags, 'dir'),
+        mode: boolFlag(flags, 'copy') ? 'copy' : 'link',
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    case 'skill-status':
+    case 'skills': {
+      const res = getSkillInstallStatus({ hubHomeDir: strFlag(flags, 'data') });
       console.log(JSON.stringify(res, null, 2));
       return;
     }
     case 'uninstall-skill': {
-      const agent = (strFlag(flags, 'agent') || 'all') as SkillTargetAgent;
-      const res = uninstallSkill(agent);
+      const agent = (strFlag(flags, 'agent') || 'agents') as SkillTargetAgent;
+      const res = uninstallSkill(agent, {
+        hubHomeDir: strFlag(flags, 'data'),
+        customDir: strFlag(flags, 'dir'),
+        allInstalled: boolFlag(flags, 'all-installed'),
+      });
       console.log(JSON.stringify(res, null, 2));
       return;
     }
