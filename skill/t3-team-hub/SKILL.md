@@ -20,7 +20,7 @@ description: 基于 t3-team-hub 中心化协作服务在 T3 Code 中建队、跨
 1. 调用 `hub_info` 确认中心服务连通；若团队已存在先 `team_get` 复用，不覆写历史数据。
 2. 调用 `project_upsert` 与 `team_upsert`（`slug` 建议 `<project>/<branchOrStream>`，跨仓专项可填多个 `projectSlugs`）。
    - 全局规则 `hub://doc/global/rules/common-rules` 与标准岗位模板 `hub://doc/global/roles/<role>` 自动继承；仅当本小队有特殊约定时，用 `doc_put(scope="team", ...)` 写增量覆写。
-3. 核对 T3 `orchestrator_capabilities`（本会话只查一次）及当前 `t3_worktree_status`（同分支共享 `existing_worktree`，否则绑定 `root` 或跨设备 `environmentId`）。
+3. 先读全局选型策略 `hub://doc/global/knowledge/model-policy`（若存在），再核对 T3 `orchestrator_capabilities`（本会话只查一次）及当前 `t3_worktree_status`（同分支共享 `existing_worktree`，否则绑定 `root` 或跨设备 `environmentId`）。
 4. 使用 `t3_thread_launch` 创建成员顶层会话（固定 `clientRequestId` 防重）；首条消息精简（只放角色定位、≤3 条红线与必读 URI：`hub://team/<slug>`、`hub://doc/team/<slug>/rules/common-rules`、`hub://doc/team/<slug>/roles/<role>`，不粘贴全文）。
 5. 立刻调用 `member_upsert` 将每个成员的 `environmentId`、`deviceLabel`、`threadId`、`threadLink`、`workspacePath`、`branch`、`modelConfig` 回填中心库；写入开发岗同步申请 `acquireBranchLease`（只读角色不申请写租约）。
 
