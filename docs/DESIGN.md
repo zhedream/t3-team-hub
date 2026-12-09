@@ -92,7 +92,9 @@
 
 - CLI 默认使用 `defaultProfile`，可通过 `-p <profile>` / `TEAMHUB_PROFILE` 随时切换；
 - T3 Code 可通过 `t3_mcp_server_update` 配置全局默认 Hub 或按 `projectId` 为特定项目绑定独立 Hub；
-- 鉴权采用极简模型：**一个全局主 Token（读写）+ 可选一个只读 Token**，面向个人多设备或信任的小团队，不做多账号注册与复杂 RBAC。
+- **双模式鉴权并存**（面向个人多设备或信任的小团队，不做多账号注册与复杂 RBAC）：
+  1. **静态 Bearer Token 模式**：一个全局主 Token（读写 `th_...`）+ 可选一个只读 Token（`thr_...`），支持 `teamhub token --rotate` 轮换；
+  2. **MCP OAuth 2.1 模式**：完整支持 RFC 9728（`/.well-known/oauth-protected-resource`）、RFC 8414（`/.well-known/oauth-authorization-server`）、RFC 7591（动态客户端注册 `/oauth/register`）、OAuth 2.1 PKCE S256（`/oauth/authorize` 浏览器批准页 + `/oauth/token` 换票与刷新令牌轮换）及 RFC 7009（`/oauth/revoke`），OAuth 票据仅以 SHA-256 哈希落盘 SQLite，支持在 Web 看板按单个设备/会话撤销授权。
 
 ---
 

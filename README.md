@@ -39,10 +39,15 @@ teamhub server --host 0.0.0.0 --port 43210
 
 首次启动会自动初始化 `~/.t3-team-hub/config.json` 与 `~/.t3-team-hub/server/teamhub.db` 并生成默认 Bearer Token。
 
-- **Web 看板**：打开 `http://<中心地址>:43210/`，粘贴 Token 即可接入。
-- **Remote MCP 接入（T3 Code / 云端 Agent 推荐）**：
-  - URL：`http://<中心地址>:43210/mcp`（云服务器建议前置 Nginx/Caddy HTTPS 反代）
-  - Header：`Authorization: Bearer <token>`
+- **Web 看板**：打开 `http://<中心地址>:43210/`，粘贴 Token 即可接入（支持在「OAuth 授权管理」页一键撤销单个已授权设备）。
+- **Remote MCP 接入（支持两套授权模式并存）**：
+  - **模式 A：静态 Bearer Token（局域网纯 HTTP / 脚本 / 简单配置最稳）**
+    - URL：`http://<中心地址>:43210/mcp`
+    - Header：`Authorization: Bearer <主Token或只读Token>`
+  - **模式 B：标准 MCP OAuth 2.1（PKCE S256 + 动态客户端注册 + 刷新令牌轮换）**
+    - 在支持 OAuth 的 MCP 客户端里**只填 URL**（`http://127.0.0.1:43210/mcp` 或公网 `https://<域名>/mcp`），不填 Header；
+    - 客户端通过 `401 WWW-Authenticate` 自动发现 `/.well-known/oauth-protected-resource` 与 `/.well-known/oauth-authorization-server` → 自动注册客户端（`/oauth/register`）→ 弹出浏览器批准页（`/oauth/authorize`，已登录 Web 看板时自动回填 Token，点一下「批准授权」即可）→ 换取 24h 访问票据 + 30d 滚动刷新票据（`/oauth/token`）；
+    - 注意：本机 `127.0.0.1` / `localhost` 允许 HTTP；跨机 OAuth 多数客户端要求前置 Nginx/Caddy HTTPS 证书，纯局域网 HTTP IP 建议直接使用模式 A（静态 Bearer Token）。
 - **本地 stdio MCP 代理（老客户端或需要直接落盘到本地缓存时）**：
   ```powershell
   teamhub mcp -p local

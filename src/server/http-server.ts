@@ -7,6 +7,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { HubService, inferMimeType } from '../domain/hub-service.js';
 import { HubError, type Actor, type DocKind, type DocScope, type HandoffStatus, type HandoffType } from '../types.js';
 import { createHubMcpServer } from './mcp-tools.js';
+import { OAuthService, renderOAuthConsentPage, type OAuthScope } from './oauth.js';
 
 export interface HubHttpServerOptions {
   hub: HubService;
@@ -114,15 +115,89 @@ function decodeHeaderValue(val: string | string[] | undefined): string | undefin
   }
 }
 
+async function readFormOrJsonBody(
+  req: http.IncomingMessage,
+  maxBytes = 256 * 1024,
+): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new HubError(413, 'PAYLOAD_TOO_LARGE', `Payload exceeds ${maxBytes} bytes`);
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {};
+  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  if (ct.includes('application/x-www-form-urlencoded')) {
+    const params = new URLSearchParams(raw);
+    const out: Record<string, string> = {};
+    for (const [k, v] of params.entries()) out[k] = v;
+    return out;
+  }
+  try {
+    return JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    const params = new URLSearchParams(raw);
+    const out: Record<string, string> = {};
+    for (const [k, v] of params.entries()) out[k] = v;
+    return out;
+  }
+}
+
+function sendHtml(res: http.ServerResponse, status: number, html: string): void {
+  const buf = Buffer.from(html, 'utf8');
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': buf.length,
+    'Cache-Control': 'no-store',
+  });
+  res.end(buf);
+}
+
+function extractBasicClientCredentials(req: http.IncomingMessage): { clientId?: string; clientSecret?: string } {
+  const auth = req.headers.authorization;
+  if (!auth || !auth.toLowerCase().startsWith('basic ')) return {};
+  try {
+    const decoded = Buffer.from(auth.slice(6).trim(), 'base64').toString('utf8');
+    const idx = decoded.indexOf(':');
+    if (idx < 0) return {};
+    return {
+      clientId: decodeURIComponent(decoded.slice(0, idx)),
+      clientSecret: decodeURIComponent(decoded.slice(idx + 1)),
+    };
+  } catch {
+    return {};
+  }
+}
+
 export async function startHubHttpServer(opts: HubHttpServerOptions): Promise<RunningHubServer> {
   const { hub, host, token, readonlyToken } = opts;
   const publicDir = opts.publicDir ?? DEFAULT_PUBLIC_DIR;
+  const oauth = new OAuthService(hub.db);
 
-  const authenticate = (req: http.IncomingMessage, url: URL): 'readwrite' | 'readonly' | null => {
+  const verifyStaticHubToken = (candidate: string): 'readwrite' | 'readonly' | null => {
+    if (!candidate) return null;
+    if (safeTokenEqual(candidate, token)) return 'readwrite';
+    if (readonlyToken && safeTokenEqual(candidate, readonlyToken)) return 'readonly';
+    return null;
+  };
+
+  const authenticate = (
+    req: http.IncomingMessage,
+    url: URL,
+  ): { role: 'readwrite' | 'readonly'; method: 'static_bearer' | 'oauth2'; clientName?: string } | null => {
     const presented = extractBearerToken(req, url);
     if (!presented) return null;
-    if (safeTokenEqual(presented, token)) return 'readwrite';
-    if (readonlyToken && safeTokenEqual(presented, readonlyToken)) return 'readonly';
+    const staticRole = verifyStaticHubToken(presented);
+    if (staticRole) return { role: staticRole, method: 'static_bearer' };
+    const oauthRes = oauth.verifyAccessToken(presented);
+    if (oauthRes) {
+      return { role: oauthRes.scope, method: 'oauth2', clientName: oauthRes.clientName };
+    }
     return null;
   };
 
@@ -145,9 +220,208 @@ export async function startHubHttpServer(opts: HubHttpServerOptions): Promise<Ru
     const method = (req.method || 'GET').toUpperCase();
 
     try {
+      const actualAddr = server.address();
+      const actualPort = typeof actualAddr === 'object' && actualAddr ? actualAddr.port : opts.port;
+      const baseUrl = getBaseUrl(req, host, actualPort);
+
       // 1. Public health check
       if (pathname === '/health' && method === 'GET') {
-        sendJson(res, 200, { ok: true, service: 't3-team-hub', version: '0.1.0' });
+        sendJson(res, 200, { ok: true, service: 't3-team-hub', version: '0.1.0', authModes: ['bearer', 'oauth2'] });
+        return;
+      }
+
+      // 1b. OAuth 2.1 Discovery (RFC 9728 + RFC 8414)
+      if (
+        (pathname === '/.well-known/oauth-protected-resource' ||
+          pathname === '/.well-known/oauth-protected-resource/mcp') &&
+        method === 'GET'
+      ) {
+        sendJson(res, 200, oauth.getProtectedResourceMetadata(baseUrl));
+        return;
+      }
+      if (
+        (pathname === '/.well-known/oauth-authorization-server' ||
+          pathname === '/.well-known/openid-configuration') &&
+        method === 'GET'
+      ) {
+        sendJson(res, 200, oauth.getAuthorizationServerMetadata(baseUrl));
+        return;
+      }
+
+      // 1c. OAuth 2.1 Dynamic Client Registration (RFC 7591)
+      if (pathname === '/oauth/register' && method === 'POST') {
+        const body = await readJsonBody(req);
+        try {
+          const registered = oauth.registerClient(body);
+          sendJson(res, 201, registered);
+        } catch (err) {
+          if (err instanceof HubError) {
+            sendJson(res, err.status, { error: err.code, error_description: err.message });
+          } else {
+            throw err;
+          }
+        }
+        return;
+      }
+
+      // 1d. OAuth 2.1 Authorization Endpoint (PKCE S256)
+      if (pathname === '/oauth/authorize' && method === 'GET') {
+        const clientId = url.searchParams.get('client_id') || '';
+        const redirectUri = url.searchParams.get('redirect_uri') || '';
+        const responseType = url.searchParams.get('response_type') || '';
+        const codeChallenge = url.searchParams.get('code_challenge') || '';
+        const codeChallengeMethod = url.searchParams.get('code_challenge_method') || 'S256';
+        const state = url.searchParams.get('state') || '';
+        const resource = url.searchParams.get('resource') || '';
+        const scopeRaw = url.searchParams.get('scope') || undefined;
+
+        const { client, scope } = oauth.validateAuthorizeParams({
+          clientId,
+          redirectUri,
+          responseType,
+          codeChallenge,
+          codeChallengeMethod,
+          scope: scopeRaw,
+          resource,
+        });
+        sendHtml(
+          res,
+          200,
+          renderOAuthConsentPage({
+            clientName: client.clientName,
+            clientId: client.clientId,
+            redirectUri,
+            state,
+            codeChallenge,
+            codeChallengeMethod,
+            scope,
+            resource,
+          }),
+        );
+        return;
+      }
+
+      if (pathname === '/oauth/authorize' && method === 'POST') {
+        const body = await readFormOrJsonBody(req);
+        const clientId = String(body.client_id || '');
+        const redirectUri = String(body.redirect_uri || '');
+        const codeChallenge = String(body.code_challenge || '');
+        const codeChallengeMethod = String(body.code_challenge_method || 'S256');
+        const state = String(body.state || '');
+        const resource = String(body.resource || '');
+        const decision = String(body.decision || 'approve');
+        const requestedScope = String(body.scope || 'readwrite');
+        const submittedToken = String(body.hub_token || '').trim();
+
+        const { client, scope } = oauth.validateAuthorizeParams({
+          clientId,
+          redirectUri,
+          responseType: 'code',
+          codeChallenge,
+          codeChallengeMethod,
+          scope: requestedScope,
+          resource,
+        });
+
+        if (decision === 'deny') {
+          const dest = new URL(redirectUri);
+          dest.searchParams.set('error', 'access_denied');
+          dest.searchParams.set('error_description', 'User denied authorization');
+          if (state) dest.searchParams.set('state', state);
+          res.writeHead(302, { Location: dest.toString() });
+          res.end();
+          return;
+        }
+
+        const verifiedRole = verifyStaticHubToken(submittedToken);
+        if (!verifiedRole) {
+          sendHtml(
+            res,
+            401,
+            renderOAuthConsentPage({
+              clientName: client.clientName,
+              clientId: client.clientId,
+              redirectUri,
+              state,
+              codeChallenge,
+              codeChallengeMethod,
+              scope,
+              resource,
+              error: 'Hub Token 无效，请输入正确的主 Token（可通过 teamhub token 查看）。',
+            }),
+          );
+          return;
+        }
+
+        const grantedScope: OAuthScope = verifiedRole === 'readonly' ? 'readonly' : scope;
+        const { code } = oauth.createAuthorizationCode({
+          clientId: client.clientId,
+          redirectUri,
+          codeChallenge,
+          codeChallengeMethod,
+          scope: grantedScope,
+          resource,
+        });
+        const dest = new URL(redirectUri);
+        dest.searchParams.set('code', code);
+        if (state) dest.searchParams.set('state', state);
+        res.writeHead(302, { Location: dest.toString() });
+        res.end();
+        return;
+      }
+
+      // 1e. OAuth 2.1 Token Endpoint (authorization_code + refresh_token)
+      if (pathname === '/oauth/token' && method === 'POST') {
+        const body = await readFormOrJsonBody(req);
+        const basic = extractBasicClientCredentials(req);
+        const grantType = String(body.grant_type || '');
+        const clientId = String(body.client_id || basic.clientId || '');
+        const clientSecret =
+          body.client_secret !== undefined ? String(body.client_secret) : basic.clientSecret;
+
+        try {
+          if (grantType === 'authorization_code') {
+            const issued = oauth.exchangeAuthorizationCode({
+              code: String(body.code || ''),
+              clientId,
+              clientSecret,
+              redirectUri: String(body.redirect_uri || ''),
+              codeVerifier: String(body.code_verifier || ''),
+            });
+            sendJson(res, 200, issued);
+            return;
+          }
+          if (grantType === 'refresh_token') {
+            const issued = oauth.refreshAccessToken({
+              refreshToken: String(body.refresh_token || ''),
+              clientId: clientId || undefined,
+              clientSecret,
+            });
+            sendJson(res, 200, issued);
+            return;
+          }
+          sendJson(res, 400, {
+            error: 'unsupported_grant_type',
+            error_description: `Unsupported grant_type: ${grantType}`,
+          });
+          return;
+        } catch (err) {
+          if (err instanceof HubError) {
+            sendJson(res, err.status, { error: err.code, error_description: err.message });
+            return;
+          }
+          throw err;
+        }
+      }
+
+      // 1f. OAuth 2.1 Token Revocation (RFC 7009)
+      if (pathname === '/oauth/revoke' && method === 'POST') {
+        const body = await readFormOrJsonBody(req);
+        const rawTok = String(body.token || '');
+        if (rawTok) {
+          oauth.revokeToken(rawTok);
+        }
+        sendJson(res, 200, { revoked: true });
         return;
       }
 
@@ -203,20 +477,27 @@ export async function startHubHttpServer(opts: HubHttpServerOptions): Promise<Ru
 
       // 4. Remote Streamable HTTP MCP: /mcp
       if (pathname === '/mcp') {
-        const authRole = authenticate(req, url);
-        if (!authRole) {
-          sendJson(res, 401, { error: 'UNAUTHORIZED', message: 'Valid Bearer token required for /mcp' });
+        const authInfo = authenticate(req, url);
+        if (!authInfo) {
+          const wwwAuth = `Bearer realm="t3-team-hub", resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"`;
+          const body = JSON.stringify({
+            error: 'UNAUTHORIZED',
+            message: 'Valid Bearer token or OAuth 2.1 access token required for /mcp',
+          });
+          res.writeHead(401, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': Buffer.byteLength(body),
+            'WWW-Authenticate': wwwAuth,
+            'Cache-Control': 'no-store',
+          });
+          res.end(body);
           return;
         }
         if (method === 'POST') {
           const parsedBody = await readJsonBody(req);
-          const actualAddr = server.address();
-          const actualPort =
-            typeof actualAddr === 'object' && actualAddr ? actualAddr.port : opts.port;
-          const baseUrl = getBaseUrl(req, host, actualPort);
           const mcpServer = createHubMcpServer(hub, {
             baseUrl,
-            readonly: authRole === 'readonly',
+            readonly: authInfo.role === 'readonly',
           });
           const transport = new StreamableHTTPServerTransport({
             sessionIdGenerator: undefined,
@@ -244,20 +525,17 @@ export async function startHubHttpServer(opts: HubHttpServerOptions): Promise<Ru
 
       // 5. Authenticated REST API: /api/v1/*
       if (pathname.startsWith('/api/v1/')) {
-        const authRole = authenticate(req, url);
-        if (!authRole) {
+        const authInfo = authenticate(req, url);
+        if (!authInfo) {
           sendJson(res, 401, { error: 'UNAUTHORIZED', message: 'Valid Bearer token required' });
           return;
         }
-        if (authRole === 'readonly' && method !== 'GET') {
+        if (authInfo.role === 'readonly' && method !== 'GET') {
           sendJson(res, 403, { error: 'READONLY_TOKEN', message: 'Readonly token cannot perform write requests' });
           return;
         }
-        const actualAddr = server.address();
-        const actualPort = typeof actualAddr === 'object' && actualAddr ? actualAddr.port : opts.port;
-        const baseUrl = getBaseUrl(req, host, actualPort);
 
-        await handleApiRequest({ req, res, url, pathname, method, hub, baseUrl, authRole });
+        await handleApiRequest({ req, res, url, pathname, method, hub, oauth, baseUrl, authRole: authInfo.role, authMethod: authInfo.method });
         return;
       }
 
@@ -308,15 +586,30 @@ async function handleApiRequest(ctx: {
   pathname: string;
   method: string;
   hub: HubService;
+  oauth: OAuthService;
   baseUrl: string;
   authRole: 'readwrite' | 'readonly';
+  authMethod: 'static_bearer' | 'oauth2';
 }): Promise<void> {
-  const { req, res, url, pathname, method, hub, baseUrl, authRole } = ctx;
+  const { req, res, url, pathname, method, hub, oauth, baseUrl, authRole, authMethod } = ctx;
   const route = pathname.slice('/api/v1'.length);
 
   // Info
   if (route === '/info' && method === 'GET') {
-    sendJson(res, 200, { ...hub.getHubInfo(), baseUrl, authRole });
+    sendJson(res, 200, { ...hub.getHubInfo(), baseUrl, authRole, authMethod, authModes: ['bearer', 'oauth2'] });
+    return;
+  }
+
+  // OAuth clients & session management
+  if (route === '/oauth/clients' && method === 'GET') {
+    sendJson(res, 200, oauth.listClientsAndSessions());
+    return;
+  }
+  if (route === '/oauth/revoke-family' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const familyId = String(body.familyId || '');
+    if (!familyId) throw new HubError(400, 'MISSING_FAMILY_ID', 'familyId is required');
+    sendJson(res, 200, oauth.revokeFamily(familyId));
     return;
   }
 

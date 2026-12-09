@@ -259,6 +259,7 @@ async function loadCurrentView() {
     if (state.view === 'timeline') return await renderTimeline();
     if (state.view === 'global-docs') return await renderGlobalDocs();
     if (state.view === 'leases') return await renderLeasesAndAssets();
+    if (state.view === 'oauth') return await renderOAuthPanel();
   } catch (err) {
     if (err.message !== 'UNAUTHORIZED') {
       elMain.innerHTML = `<div class="card"><div class="error-text">加载失败：${esc(err.message)}</div></div>`;
@@ -690,6 +691,70 @@ async function renderLeasesAndAssets() {
   });
 
   bindCommonInteractions(elMain);
+}
+
+async function renderOAuthPanel() {
+  const data = await api('/api/v1/oauth/clients');
+  elMain.innerHTML = `
+    <div class="page-header">
+      <h2>OAuth 2.1 授权管理</h2>
+      <span class="mono muted">双模式：静态 Bearer Token + MCP OAuth 2.1 (PKCE + DCR)</span>
+    </div>
+    <div class="card">
+      <div class="card-header"><h3>已授权会话 (${data.sessions.length})</h3></div>
+      ${
+        data.sessions.length === 0
+          ? '<div class="muted">暂无 OAuth 授权会话。MCP 客户端只填 URL（不填 Header）发起连接时会自动弹出浏览器批准授权。</div>'
+          : `<table class="table">
+              <thead><tr><th>客户端</th><th>权限</th><th>状态</th><th>最后使用</th><th>刷新票据有效期</th><th>操作</th></tr></thead>
+              <tbody>${data.sessions
+                .map(
+                  (s) => `<tr>
+                    <td><strong>${esc(s.clientName || s.clientId)}</strong><div class="mono muted" style="font-size:11px">${esc(s.clientId)}</div></td>
+                    <td><span class="pill ${s.scope === 'readonly' ? 'pill-yellow' : 'pill-green'}">${esc(s.scope)}</span></td>
+                    <td>${s.revoked ? '<span class="pill pill-muted">已撤销</span>' : '<span class="pill pill-green">活跃</span>'}</td>
+                    <td class="muted">${fmtTime(s.lastUsedAt)}</td>
+                    <td class="muted">${fmtTime(s.refreshExpiresAt)}</td>
+                    <td>${!s.revoked && state.authRole === 'readwrite' ? `<button class="btn btn-sm" data-revoke-family="${esc(s.familyId)}">撤销授权</button>` : '-'}</td>
+                  </tr>`,
+                )
+                .join('')}</tbody>
+            </table>`
+      }
+    </div>
+    <div class="card">
+      <div class="card-header"><h3>动态注册客户端 (${data.clients.length})</h3></div>
+      ${
+        data.clients.length === 0
+          ? '<div class="muted">尚无动态注册的客户端。</div>'
+          : `<table class="table">
+              <thead><tr><th>名称</th><th>Client ID</th><th>认证方式</th><th>回调地址</th><th>注册时间</th></tr></thead>
+              <tbody>${data.clients
+                .map(
+                  (c) => `<tr>
+                    <td><strong>${esc(c.clientName)}</strong></td>
+                    <td class="mono">${esc(c.clientId)}</td>
+                    <td class="mono">${esc(c.tokenEndpointAuthMethod)}</td>
+                    <td class="mono" style="font-size:12px">${esc(c.redirectUris.join(', '))}</td>
+                    <td class="muted">${fmtTime(c.createdAt)}</td>
+                  </tr>`,
+                )
+                .join('')}</tbody>
+            </table>`
+      }
+    </div>
+  `;
+
+  elMain.querySelectorAll('[data-revoke-family]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await api('/api/v1/oauth/revoke-family', {
+        method: 'POST',
+        body: JSON.stringify({ familyId: btn.dataset.revokeFamily }),
+      });
+      toast('已撤销该 OAuth 会话授权');
+      await renderOAuthPanel();
+    });
+  });
 }
 
 async function renderSearchResults(q) {
