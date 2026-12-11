@@ -1,3 +1,5 @@
+import { esc, renderMarkdown } from './markdown.js';
+
 const TOKEN_KEY = 't3_team_hub_token';
 
 const HANDOFF_TYPES = [
@@ -58,14 +60,6 @@ const elModalTitle = document.getElementById('modal-title');
 const elModalBody = document.getElementById('modal-body');
 const elSearch = document.getElementById('global-search');
 
-function esc(str) {
-  return String(str ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
 function fmtTime(iso) {
   if (!iso) return '-';
   const d = new Date(iso);
@@ -108,39 +102,6 @@ async function copyText(text, label = '已复制') {
     ta.remove();
     toast(label);
   }
-}
-
-function renderMarkdownLite(md) {
-  const safe = esc(md || '');
-  const lines = safe.split(/\r?\n/);
-  let html = '';
-  let inCode = false;
-  for (const line of lines) {
-    if (line.startsWith('```')) {
-      html += inCode ? '</code></pre>' : '<pre><code>';
-      inCode = !inCode;
-      continue;
-    }
-    if (inCode) {
-      html += line + '\n';
-      continue;
-    }
-    if (/^###\s+/.test(line)) html += `<h3>${inlineMd(line.slice(4))}</h3>`;
-    else if (/^##\s+/.test(line)) html += `<h2>${inlineMd(line.slice(3))}</h2>`;
-    else if (/^#\s+/.test(line)) html += `<h1>${inlineMd(line.slice(2))}</h1>`;
-    else if (/^[-*]\s+/.test(line)) html += `<div style="padding-left:14px">• ${inlineMd(line.slice(2))}</div>`;
-    else if (line.trim() === '---') html += '<hr style="border:none;border-top:1px solid var(--border);margin:12px 0">';
-    else if (line.trim() === '') html += '<div style="height:8px"></div>';
-    else html += `<div>${inlineMd(line)}</div>`;
-  }
-  if (inCode) html += '</code></pre>';
-  return `<div class="md-view">${html}</div>`;
-}
-
-function inlineMd(s) {
-  return s
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
-    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
 }
 
 function statusPill(status) {
@@ -1319,11 +1280,19 @@ function bindCommonInteractions(root) {
   });
 
   root.querySelectorAll('[data-open-handoff]').forEach((el) => {
-    el.addEventListener('click', () => openHandoffModal(el.dataset.openHandoff));
+    el.addEventListener('click', (e) => {
+      if (el.tagName === 'A') e.preventDefault();
+      e.stopPropagation();
+      openHandoffModal(el.dataset.openHandoff).catch((err) => toast(`打开交接单失败：${err.message}`));
+    });
   });
 
   root.querySelectorAll('[data-open-doc-uri]').forEach((el) => {
-    el.addEventListener('click', () => openDocModal(el.dataset.openDocUri));
+    el.addEventListener('click', (e) => {
+      if (el.tagName === 'A') e.preventDefault();
+      e.stopPropagation();
+      openDocModal(el.dataset.openDocUri).catch((err) => toast(`打开文档失败：${err.message}`));
+    });
   });
 
   root.querySelectorAll('[data-preview-asset]').forEach((el) => {
@@ -1399,7 +1368,7 @@ async function openHandoffModal(id) {
         </summary>
         <div class="timeline-body">
           ${roundGit}
-          ${renderMarkdownLite(entry.body || '')}
+          ${renderMarkdown(entry.body || '')}
           ${entry.resolutionNote ? `<div class="timeline-note"><strong>收口备注：</strong>${esc(entry.resolutionNote)}</div>` : ''}
           ${renderRoundAssets(entry.assets)}
         </div>
@@ -1492,9 +1461,10 @@ async function openDocModal(uri) {
           ${state.authRole === 'readwrite' ? '<button class="btn btn-sm btn-primary" id="btn-doc-edit">在线编辑</button>' : ''}
         </div>
       </div>
-      <div class="card" style="background:var(--bg)">${renderMarkdownLite(data.view.content || '')}</div>
+      <div class="card" style="background:var(--bg)">${renderMarkdown(data.view.content || '')}</div>
     `,
   );
+  bindCommonInteractions(elModalBody);
   document.getElementById('btn-doc-edit')?.addEventListener('click', () => {
     openDocEditorModal({
       scope: d.scope,
