@@ -36,6 +36,22 @@ teamhub token --readonly --rotate   # 轮换只读 Token
 - **静态 Bearer 模式**：Remote MCP 配 `url: http(s)://<host>:43210/mcp` + `Authorization: Bearer <token>`（局域网纯 HTTP / 脚本最稳）。
 - **OAuth 2.1 模式**：MCP 客户端**仅填 URL、不填 Header**即可自动发现 `/.well-known/oauth-protected-resource` 并弹浏览器批准授权；单设备撤销在 Web 看板「OAuth 授权管理」页完成。本机 `127.0.0.1/localhost` 允许 HTTP，跨机 OAuth 多数客户端要求前置 HTTPS。
 
+### 2.1 各客户端 MCP 注册方式速查（可选，与 Skill 安装无先后要求）
+
+1. **T3 Code（全局 / 跨设备 `environmentId` / 单项目 `projectId`）**
+   - 可在 T3 设置页手动添加，或由 Agent 调用 `t3_mcp_servers_read` + `t3_mcp_server_update` 写入（勿手改 `settings.json`）：
+     - OAuth 2.1 Remote：`{ "name": "t3-team-hub", "server": { "url": "https://<hub-host>:43210/mcp" } }`
+     - 静态 Bearer Remote（配合 `request_secret`）：`{ "name": "t3-team-hub", "server": { "url": "http://<lan-ip>:43210/mcp", "headers": { "Authorization": { "secretRef": "<ref>", "prefix": "Bearer " } } } }`
+     - 本地 `stdio` 代理：`{ "name": "t3-team-hub", "server": { "command": "teamhub", "args": ["mcp"] } }`
+2. **Claude Code CLI（全局 `~/.claude.json` 或项目根目录 `.mcp.json`）**
+   - OAuth / HTTP：`claude mcp add --transport http t3-team-hub https://<hub-host>:43210/mcp`（`-s user` 全局 / `-s project` 项目级 `.mcp.json`）
+   - 本地 `stdio`：`claude mcp add --transport stdio t3-team-hub -- teamhub mcp`
+3. **Codex CLI（`~/.codex/config.toml`）**
+   - HTTP：`[mcp_servers.t3-team-hub]` + `url = "https://<hub-host>:43210/mcp"`（或使用 `command = "teamhub"`、`args = ["mcp"]`）
+4. **Cursor（`~/.cursor/mcp.json` 或项目 `.cursor/mcp.json`） / CC Switch**
+   - Remote HTTP：`{ "mcpServers": { "t3-team-hub": { "url": "https://<hub-host>:43210/mcp" } } }`
+   - 独立 CLI 多端同步可在 CC Switch 的 MCP 面板统一勾选；在 T3 Code 中已配同名全局服务时，底层 Provider 无需重复配置。
+
 ---
 
 ## 3. 多 Hub Profile 管理（`~/.t3-team-hub/config.json`）
@@ -132,14 +148,14 @@ teamhub teams [-p <profile>]
 teamhub handoffs [--open] [--team <slug>] [-p <profile>]
 teamhub timeline --from 2026-12-07 --until 2026-12-11 [-p <profile>]
 
-# 默认软链（Windows 使用免管理员权限 Junction）到 ~/.agents/skills/t3-team-hub，仓库更新自动生效
+# 默认以标准目录符号链接（Windows 优先 SymbolicLink，未开开发者模式时自动回退 Junction）挂载到 ~/.agents/skills/t3-team-hub，仓库更新自动生效
 teamhub install-skill
-# 个别不支持 ~/.agents 的 Agent 或版本再按需指定安装（支持 codex|claude|cursor|gemini|cc-switch|all 或 --dir）
+# 个别不支持 ~/.agents 的 Agent 或版本再按需指定安装（支持 codex|claude|cursor|gemini|cc-switch|all 或 --dir；禁止 --dir 与源码 skill/ 目录重叠）
 teamhub install-skill --agent codex
 teamhub install-skill --dir D:\custom-agent\skills
 # 如确实需要独立副本而非软链，加 --copy
 
-# 反向查询：结合安装登记表 (~/.t3-team-hub/skill-installs.json) + 全标准目录实时扫描，列出所有安装位置与软链状态
+# 反向查询：结合安装登记表 (~/.t3-team-hub/skill-installs.json) + 全标准目录实时扫描，列出所有安装位置、链接类型 (linkKind) 与状态
 teamhub skill-status
 
 # 卸载（仅移除软链，绝不触碰仓库源码）

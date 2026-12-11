@@ -339,6 +339,59 @@ describe('HTTP Server, Remote MCP, Stdio Proxy, Assets & Local Migration E2E', (
       /exists/,
     );
 
+    // Reinstalling over an existing legitimate symlink pointing to source must still succeed
+    const reinstallRes = installSkill('agents', { userHome: fakeUserHome, hubHomeDir: fakeHubHome });
+    assert.equal(reinstallRes.installed.length, 1);
+
+    // Source-overlap safety guard: reject same, nested, ancestor, and symlink-alias targets on install & uninstall
+    const fakeSourceRoot = path.join(tmpDir, 'fake-skill-repo', 'skill');
+    const fakeSourceDir = path.join(fakeSourceRoot, 't3-team-hub');
+    fs.mkdirSync(fakeSourceDir, { recursive: true });
+    fs.writeFileSync(path.join(fakeSourceDir, 'SKILL.md'), '# test skill\n', 'utf8');
+
+    // Same directory as source
+    assert.throws(
+      () => installSkill('agents', { sourceDir: fakeSourceDir, customDir: fakeSourceDir, hubHomeDir: fakeHubHome }),
+      /overlaps with source directory/,
+    );
+    assert.throws(
+      () => uninstallSkill('agents', { sourceDir: fakeSourceDir, customDir: fakeSourceDir, hubHomeDir: fakeHubHome }),
+      /overlaps with source directory/,
+    );
+    // Parent directory (resolves directly to fakeSourceDir)
+    assert.throws(
+      () => installSkill('agents', { sourceDir: fakeSourceDir, customDir: fakeSourceRoot, hubHomeDir: fakeHubHome }),
+      /overlaps with source directory/,
+    );
+    // Nested inside source (even if subfolder doesn't exist yet)
+    assert.throws(
+      () =>
+        installSkill('agents', {
+          sourceDir: fakeSourceDir,
+          customDir: path.join(fakeSourceDir, 'nested'),
+          hubHomeDir: fakeHubHome,
+        }),
+      /overlaps with source directory/,
+    );
+    // Symlink alias pointing to source parent
+    const aliasParent = path.join(tmpDir, 'alias-skill-parent');
+    createDirectoryLink(fakeSourceRoot, aliasParent);
+    assert.throws(
+      () => installSkill('agents', { sourceDir: fakeSourceDir, customDir: aliasParent, hubHomeDir: fakeHubHome }),
+      /overlaps with source directory/,
+    );
+    // Shared-prefix sibling directory MUST remain allowed
+    const siblingDir = path.join(fakeSourceRoot, 't3-team-hub-sibling');
+    const siblingRes = installSkill('agents', {
+      sourceDir: fakeSourceDir,
+      customDir: siblingDir,
+      hubHomeDir: fakeHubHome,
+    });
+    assert.equal(siblingRes.installed.length, 1);
+    uninstallSkill('agents', { sourceDir: fakeSourceDir, customDir: siblingDir, hubHomeDir: fakeHubHome });
+    // Source file must remain completely untouched after all guard tests
+    assert.equal(fs.readFileSync(path.join(fakeSourceDir, 'SKILL.md'), 'utf8'), '# test skill\n');
+
     // Also install into a custom directory & cursor copy
     installSkill('agents', { userHome: fakeUserHome, hubHomeDir: fakeHubHome, customDir: customSkillsDir });
     installSkill('cursor', { userHome: fakeUserHome, hubHomeDir: fakeHubHome, mode: 'copy' });

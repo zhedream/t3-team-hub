@@ -69,6 +69,55 @@ function normPathKey(p: string): string {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+function resolveDeepestExistingRealpath(p: string): string {
+  const abs = path.resolve(p);
+  const missingTail: string[] = [];
+  let cursor = abs;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cursor);
+      return missingTail.length > 0 ? path.join(real, ...missingTail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return abs;
+      }
+      missingTail.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function resolveCanonicalEntryPath(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  const parent = path.dirname(abs);
+  if (parent === abs) {
+    return resolveDeepestExistingRealpath(abs);
+  }
+  return path.join(resolveDeepestExistingRealpath(parent), path.basename(abs));
+}
+
+function isSameOrNestedPath(parentPath: string, childPath: string): boolean {
+  const a = normPathKey(parentPath);
+  const b = normPathKey(childPath);
+  const rel = path.relative(a, b);
+  const isParentTraversal = rel === '..' || rel.startsWith(`..${path.sep}`);
+  return rel === '' || (!isParentTraversal && !path.isAbsolute(rel));
+}
+
+export function assertTargetDoesNotOverlapSource(targetPath: string, sourceDir: string): void {
+  const canonicalSource = resolveDeepestExistingRealpath(sourceDir);
+  const canonicalTarget = resolveCanonicalEntryPath(targetPath);
+  if (
+    isSameOrNestedPath(canonicalSource, canonicalTarget) ||
+    isSameOrNestedPath(canonicalTarget, canonicalSource)
+  ) {
+    throw new Error(
+      `Refusing to modify skill target "${targetPath}" because it overlaps with source directory "${canonicalSource}".`,
+    );
+  }
+}
+
 export function getKnownAgentSkillDir(agent: KnownSkillAgent, userHome?: string): string {
   const home = userHome || os.homedir();
   switch (agent) {
@@ -212,6 +261,9 @@ export function installSkill(
   }
   const mode: SkillInstallMode = opts.mode || 'link';
   const targets = resolveSkillTargets(agent, { userHome: opts.userHome, customDir: opts.customDir });
+  for (const t of targets) {
+    assertTargetDoesNotOverlapSource(t.targetPath, src);
+  }
   const registry = loadRegistry(opts.hubHomeDir);
   const byKey = new Map(registry.map((e) => [normPathKey(e.path), e]));
   const ts = new Date().toISOString();
@@ -367,15 +419,21 @@ export function uninstallSkill(
   opts: {
     userHome?: string;
     hubHomeDir?: string;
+    sourceDir?: string;
     customDir?: string;
     allInstalled?: boolean;
   } = {},
 ): { removed: string[] } {
+  const src = path.resolve(opts.sourceDir || PACKAGE_SKILL_DIR);
   const registry = loadRegistry(opts.hubHomeDir);
   const targetsToRemove = new Map<string, string>();
 
   if (opts.allInstalled) {
-    const status = getSkillInstallStatus({ userHome: opts.userHome, hubHomeDir: opts.hubHomeDir });
+    const status = getSkillInstallStatus({
+      userHome: opts.userHome,
+      hubHomeDir: opts.hubHomeDir,
+      sourceDir: src,
+    });
     for (const s of status.installs) {
       targetsToRemove.set(normPathKey(s.path), s.path);
     }
@@ -383,6 +441,10 @@ export function uninstallSkill(
     for (const t of resolveSkillTargets(agent, { userHome: opts.userHome, customDir: opts.customDir })) {
       targetsToRemove.set(normPathKey(t.targetPath), t.targetPath);
     }
+  }
+
+  for (const targetPath of targetsToRemove.values()) {
+    assertTargetDoesNotOverlapSource(targetPath, src);
   }
 
   const removed: string[] = [];

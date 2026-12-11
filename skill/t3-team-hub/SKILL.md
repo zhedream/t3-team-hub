@@ -10,6 +10,17 @@ description: 基于 t3-team-hub 中心化协作服务在 T3 Code 中建队、跨
 - **数据面（成员表、规则、职责、看板、决策、知识、交接单、附件）**：全部托管在 `t3-team-hub` 中心服务，**项目工作区不创建本地 `temp/team_docs/`**。
 - **逻辑 URI 门牌号**：跨项目、跨 worktree、跨设备一律引用 `hub://team/...`、`hub://doc/...`、`hub://handoff/H-xxxx`、`hub://asset/A-xxxx`，不引用本地盘符路径。
 
+## 0. MCP 连通检查与按需接入（与 Skill 安装无先后要求）
+
+安装本 Skill 与注册 `t3-team-hub` MCP **不强制先后顺序**；仅当当前会话尚未挂载 `t3-team-hub` MCP 工具、或用户明确要求接入新环境/新项目时，再按客户端按需补接：
+1. **T3 Code 环境（通过工具注册，不手改 `settings.json`）**：
+   - 先调 `t3_mcp_servers_read`（可按需指定 `environmentId` 或 `projectId`）确认现有配置；
+   - 再调 `t3_mcp_server_update` 登记 `name: "t3-team-hub"`：
+     - **Remote OAuth 2.1（HTTPS 或本机 localhost，零静态密钥）**：`server: { url: "https://<hub-host>:43210/mcp" }`
+     - **Remote 静态 Bearer（纯局域网 HTTP）**：先通过 `request_secret` 获取 Token，再以 `{ secretRef, prefix: "Bearer " }` 写入 `Authorization` Header（不落明文）
+     - **本地 `stdio` 代理**：`server: { command: "teamhub", args: ["mcp"] }`（多 Profile 可追加 `"-p", "<profile>"`）
+2. **其他 CLI / IDE 或项目级配置（Claude Code / Codex / Cursor / `.mcp.json`）**：查阅 [CLI 运维与迁移参考 §2.1](references/cli-ops.md)，按需由用户手动配置、通过 CC Switch 同步，或在获用户授权后由 Agent 协助写入。
+
 ## 1. 建队与入队（模式 A / 模式 B）
 
 先识别协作模式：
