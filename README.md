@@ -97,11 +97,12 @@ teamhub teams
 teamhub handoffs --open
 teamhub timeline --from 2026-12-07 --until 2026-12-11
 
-# 安装独立技能 $t3-team-hub（默认软链到 ~/.agents/skills/t3-team-hub，源码更新实时生效）
+# 安装独立技能 $t3-team-hub（仅管理 Skill 软链，不修改宿主 MCP 配置文件；与 MCP 注册无先后要求）
+# 默认以标准目录符号链接（Windows 优先 SymbolicLink，未开开发者模式时自动回退 Junction）挂载到 ~/.agents/skills/t3-team-hub
 teamhub install-skill
 # 个别不支持 ~/.agents 的 Agent 再按需指定：codex | claude | cursor | gemini | cc-switch | all 或 --dir <路径>
 teamhub install-skill --agent codex
-# 反向查询所有已安装位置、软链目标与有效状态
+# 反向查询所有已安装位置、软链类型 (linkKind) 与有效状态
 teamhub skill-status
 # 卸载（仅移除软链，不删源码）
 teamhub uninstall-skill --all-installed
