@@ -7,11 +7,13 @@ import { ensureDir, getHomeDir } from '../config.js';
 export type KnownSkillAgent = 'agents' | 'codex' | 'claude' | 'cursor' | 'gemini' | 'cc-switch';
 export type SkillTargetAgent = KnownSkillAgent | 'all';
 export type SkillInstallMode = 'link' | 'copy';
+export type SkillLinkKind = 'symlink' | 'junction';
 
 export interface SkillRegistryEntry {
   path: string;
   agent: string;
   mode: SkillInstallMode;
+  linkKind?: SkillLinkKind;
   source: string;
   installedAt: string;
 }
@@ -21,6 +23,7 @@ export interface SkillInstallStatusItem {
   agent: string;
   registered: boolean;
   state: 'linked' | 'linked_other' | 'broken_link' | 'copied' | 'missing';
+  linkKind: SkillLinkKind | null;
   linkTarget: string | null;
   pointsToCurrentSource: boolean;
   installedAt: string | null;
@@ -146,6 +149,43 @@ function safeRemovePathOrLink(targetPath: string): boolean {
   return true;
 }
 
+export function createDirectoryLink(
+  src: string,
+  targetPath: string,
+  opts: {
+    platform?: NodeJS.Platform;
+    symlinkFn?: (target: fs.PathLike, path: fs.PathLike, type?: fs.symlink.Type | null) => void;
+  } = {},
+): { linkKind: SkillLinkKind; warning?: string } {
+  const platform = opts.platform ?? process.platform;
+  const symlinkFn = opts.symlinkFn ?? fs.symlinkSync;
+
+  if (platform !== 'win32') {
+    symlinkFn(src, targetPath, 'dir');
+    return { linkKind: 'symlink' };
+  }
+
+  // On Windows, prefer standard directory SymbolicLink ('dir') so cross-platform
+  // scanners (e.g., Antigravity) that only check is_dir() || is_symlink() don't
+  // silently skip NTFS mount-point Junctions. Automatically fall back to 'junction'
+  // when Developer Mode is disabled and no Admin privileges are available.
+  try {
+    symlinkFn(src, targetPath, 'dir');
+    return { linkKind: 'symlink' };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'EPERM' && code !== 'EACCES') {
+      throw err;
+    }
+    symlinkFn(src, targetPath, 'junction');
+    return {
+      linkKind: 'junction',
+      warning:
+        'Windows 未开启开发者模式且无管理员权限，已自动回退为目录联接（Junction）。部分客户端（如 Antigravity）在自动发现 Skill 时可能忽略 Junction；建议开启「Windows 设置 → 系统 → 开发者选项 → 开发者模式」后重新运行 teamhub install-skill。',
+    };
+  }
+}
+
 export function installSkill(
   agent: SkillTargetAgent = 'agents',
   opts: {
@@ -158,7 +198,13 @@ export function installSkill(
 ): {
   mode: SkillInstallMode;
   source: string;
-  installed: Array<{ agent: string; path: string; mode: SkillInstallMode }>;
+  installed: Array<{
+    agent: string;
+    path: string;
+    mode: SkillInstallMode;
+    linkKind?: SkillLinkKind;
+    warning?: string;
+  }>;
 } {
   const src = path.resolve(opts.sourceDir || PACKAGE_SKILL_DIR);
   if (!fs.existsSync(src)) {
@@ -169,16 +215,24 @@ export function installSkill(
   const registry = loadRegistry(opts.hubHomeDir);
   const byKey = new Map(registry.map((e) => [normPathKey(e.path), e]));
   const ts = new Date().toISOString();
-  const installed: Array<{ agent: string; path: string; mode: SkillInstallMode }> = [];
+  const installed: Array<{
+    agent: string;
+    path: string;
+    mode: SkillInstallMode;
+    linkKind?: SkillLinkKind;
+    warning?: string;
+  }> = [];
 
   for (const t of targets) {
     ensureDir(path.dirname(t.targetPath));
     safeRemovePathOrLink(t.targetPath);
 
+    let linkKind: SkillLinkKind | undefined;
+    let warning: string | undefined;
     if (mode === 'link') {
-      // On Windows, 'junction' works without Admin privileges and behaves identically to directory symlinks.
-      const linkType = process.platform === 'win32' ? 'junction' : 'dir';
-      fs.symlinkSync(src, t.targetPath, linkType);
+      const linkRes = createDirectoryLink(src, t.targetPath);
+      linkKind = linkRes.linkKind;
+      warning = linkRes.warning;
     } else {
       copyDirRecursive(src, t.targetPath);
     }
@@ -187,10 +241,17 @@ export function installSkill(
       path: t.targetPath,
       agent: t.agent,
       mode,
+      ...(linkKind ? { linkKind } : {}),
       source: src,
       installedAt: ts,
     });
-    installed.push({ agent: t.agent, path: t.targetPath, mode });
+    installed.push({
+      agent: t.agent,
+      path: t.targetPath,
+      mode,
+      ...(linkKind ? { linkKind } : {}),
+      ...(warning ? { warning } : {}),
+    });
   }
 
   saveRegistry(Array.from(byKey.values()), opts.hubHomeDir);
@@ -235,6 +296,7 @@ export function getSkillInstallStatus(
           agent: item.agent,
           registered: true,
           state: 'missing',
+          linkKind: null,
           linkTarget: null,
           pointsToCurrentSource: false,
           installedAt: item.reg.installedAt,
@@ -259,6 +321,7 @@ export function getSkillInstallStatus(
           agent: item.agent,
           registered: Boolean(item.reg),
           state: 'broken_link',
+          linkKind: item.reg?.linkKind ?? null,
           linkTarget: rawTarget,
           pointsToCurrentSource: false,
           installedAt: item.reg?.installedAt ?? null,
@@ -270,6 +333,7 @@ export function getSkillInstallStatus(
           agent: item.agent,
           registered: Boolean(item.reg),
           state: matches ? 'linked' : 'linked_other',
+          linkKind: item.reg?.linkKind ?? null,
           linkTarget: resolvedTarget,
           pointsToCurrentSource: matches,
           installedAt: item.reg?.installedAt ?? null,
@@ -284,6 +348,7 @@ export function getSkillInstallStatus(
       agent: item.agent,
       registered: Boolean(item.reg),
       state: 'copied',
+      linkKind: null,
       linkTarget: null,
       pointsToCurrentSource: false,
       installedAt: item.reg?.installedAt ?? null,

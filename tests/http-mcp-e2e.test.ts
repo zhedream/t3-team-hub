@@ -9,7 +9,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { HubApiClient } from '../src/client/api-client.js';
 import { exportHubToDir, importLocalTeamDocs } from '../src/client/local-io.js';
-import { getSkillInstallStatus, installSkill, uninstallSkill } from '../src/client/skill-installer.js';
+import { createDirectoryLink, getSkillInstallStatus, installSkill, uninstallSkill } from '../src/client/skill-installer.js';
 import { saveConfig } from '../src/config.js';
 import { HubService } from '../src/domain/hub-service.js';
 import { startDaemon, stopDaemon } from '../src/daemon.js';
@@ -288,6 +288,7 @@ describe('HTTP Server, Remote MCP, Stdio Proxy, Assets & Local Migration E2E', (
     const instDefault = installSkill('agents', { userHome: fakeUserHome, hubHomeDir: fakeHubHome });
     assert.equal(instDefault.mode, 'link');
     assert.equal(instDefault.installed.length, 1);
+    assert.ok(instDefault.installed[0]!.linkKind === 'symlink' || instDefault.installed[0]!.linkKind === 'junction');
     const installedPath = instDefault.installed[0]!.path;
     assert.ok(installedPath.endsWith(path.join('.agents', 'skills', 't3-team-hub')));
     assert.equal(fs.lstatSync(installedPath).isSymbolicLink(), true);
@@ -296,6 +297,47 @@ describe('HTTP Server, Remote MCP, Stdio Proxy, Assets & Local Migration E2E', (
     assert.ok(fs.existsSync(path.join(installedPath, 'references', 'cli-ops.md')));
     const hashBefore = crypto.createHash('sha256').update(fs.readFileSync(installedSkillMd)).digest('hex');
     assert.equal(hashBefore.length, 64);
+
+    // Windows link strategy unit check: prefers 'dir' symlink and falls back to 'junction' only on EPERM/EACCES
+    const winCalls: Array<string | null | undefined> = [];
+    const fallbackRes = createDirectoryLink('/src', '/dst', {
+      platform: 'win32',
+      symlinkFn: (_s, _d, type) => {
+        winCalls.push(type);
+        if (type === 'dir') {
+          const err = new Error('operation not permitted') as NodeJS.ErrnoException;
+          err.code = 'EPERM';
+          throw err;
+        }
+      },
+    });
+    assert.deepEqual(winCalls, ['dir', 'junction']);
+    assert.equal(fallbackRes.linkKind, 'junction');
+    assert.ok(fallbackRes.warning && fallbackRes.warning.includes('开发者模式'));
+
+    const winDirectCalls: Array<string | null | undefined> = [];
+    const directRes = createDirectoryLink('/src', '/dst', {
+      platform: 'win32',
+      symlinkFn: (_s, _d, type) => {
+        winDirectCalls.push(type);
+      },
+    });
+    assert.deepEqual(winDirectCalls, ['dir']);
+    assert.equal(directRes.linkKind, 'symlink');
+    assert.equal(directRes.warning, undefined);
+
+    assert.throws(
+      () =>
+        createDirectoryLink('/src', '/dst', {
+          platform: 'win32',
+          symlinkFn: () => {
+            const err = new Error('exists') as NodeJS.ErrnoException;
+            err.code = 'EEXIST';
+            throw err;
+          },
+        }),
+      /exists/,
+    );
 
     // Also install into a custom directory & cursor copy
     installSkill('agents', { userHome: fakeUserHome, hubHomeDir: fakeHubHome, customDir: customSkillsDir });
