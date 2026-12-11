@@ -462,7 +462,7 @@ export function createHubMcpServer(
   server.registerTool(
     'handoff_list',
     {
-      description: '按条件列出交接单摘要列表（不返正文，省上下文）。',
+      description: '按条件列出交接单摘要列表（不返正文，省上下文）；传 groupByChain=true 可按事项（链）聚合展示最新轮。',
       inputSchema: {
         teamSlug: z.string().optional(),
         projectSlug: z.string().optional(),
@@ -480,6 +480,7 @@ export function createHubMcpServer(
           .optional(),
         since: z.string().optional(),
         until: z.string().optional(),
+        groupByChain: z.boolean().optional().describe('是否按 chainId 聚合（每条链只返最新轮与 chainMeta 统计）'),
         limit: z.number().int().min(1).max(200).optional(),
       },
     },
@@ -539,13 +540,18 @@ export function createHubMcpServer(
   server.registerTool(
     'handoff_update',
     {
-      description: '更新交接单状态（open → acked → resolved → closed）、结论 verdict、收口备注或补充附件 ID。',
+      description:
+        '更新交接单状态（open → acked → resolved → closed）、结论 verdict、收口备注或补充附件 ID；标记 resolved/closed 时默认级联收口同链前序/整链轮次（可设 cascadeChain=false 仅改单条）。',
       inputSchema: {
         id: z.string(),
         status: z.enum(['open', 'acked', 'resolved', 'closed']).optional(),
         verdict: z.enum(['pass', 'changes_requested', 'blocked']).optional(),
         resolutionNote: z.string().optional(),
         appendAssetIds: z.array(z.string()).optional(),
+        cascadeChain: z
+          .boolean()
+          .optional()
+          .describe('默认 true：标 resolved 时自动收口同链更早未闭环轮次，标 closed 时整条链全部 closed'),
         actor: actorSchema,
       },
     },

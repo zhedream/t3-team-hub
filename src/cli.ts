@@ -124,7 +124,8 @@ function printHelp(): void {
                                                                           多库合并到独立目录 + 离线对比预览（绝不自动恢复）
 
   teamhub teams [-p <profile>]
-  teamhub handoffs [--open] [--team <slug>] [-p <profile>]
+  teamhub handoffs [--open] [--grouped] [--team <slug>] [-p <profile>]
+  teamhub cleanup-zombies [--dry-run] [-p <profile>]                      清理已有后续轮次或已终结链的历史僵尸交接单（幂等）
   teamhub timeline [--from YYYY-MM-DD] [--until YYYY-MM-DD] [-p <profile>]
 
   teamhub install-skill [--agent agents|codex|claude|cursor|gemini|cc-switch|all] [--dir <path>] [--copy]
@@ -540,9 +541,18 @@ async function main(): Promise<void> {
       const client = makeClient(flags);
       const qs = new URLSearchParams();
       if (boolFlag(flags, 'open')) qs.set('status', 'open,acked');
+      if (boolFlag(flags, 'grouped')) qs.set('groupByChain', 'true');
       const team = strFlag(flags, 'team');
       if (team) qs.set('teamSlug', team);
       const res = await client.requestJson('GET', `/api/v1/handoffs?${qs.toString()}`);
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    case 'cleanup-zombies': {
+      const client = makeClient(flags);
+      const res = await client.requestJson('POST', '/api/v1/handoffs/cleanup-zombies', {
+        dryRun: boolFlag(flags, 'dry-run'),
+      });
       console.log(JSON.stringify(res, null, 2));
       return;
     }

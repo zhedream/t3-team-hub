@@ -181,6 +181,66 @@ export interface HandoffRecord {
   updatedAt: string;
 }
 
+export interface HandoffChainMeta {
+  rootId: string;
+  rootTitle: string;
+  rootType: HandoffType;
+  rootCreatedAt: string;
+  latestId: string;
+  roundCount: number;
+  maxRound: number;
+  openCount: number;
+  totalAssets: number;
+  isCrossTeam: boolean;
+}
+
+export interface HandoffSummary {
+  id: string;
+  uri: string;
+  chainId: string;
+  parentId: string | null;
+  round: number;
+  type: HandoffType;
+  status: HandoffStatus;
+  verdict: HandoffVerdict | null;
+  fromTeamSlug: string | null;
+  fromRoleKey: string;
+  fromThreadId: string;
+  sponsoredBy: string | null;
+  toTeamSlug: string;
+  toRoleKey: string;
+  toThreadId: string;
+  projectSlugs: string[];
+  title: string;
+  summary: string;
+  sizeBytes: number;
+  lineCount: number;
+  gitRef: GitRef | null;
+  assetIds: string[];
+  resolutionNote: string;
+  createdAt: string;
+  updatedAt: string;
+  chainMeta?: HandoffChainMeta;
+}
+
+export interface ZombieCleanupItem {
+  id: string;
+  chainId: string;
+  round: number;
+  fromStatus: HandoffStatus;
+  toStatus: 'resolved' | 'closed';
+  headId: string;
+  headStatus: HandoffStatus;
+  reason: string;
+}
+
+export interface ZombieCleanupReport {
+  dryRun: boolean;
+  scannedChains: number;
+  affectedCount: number;
+  items: ZombieCleanupItem[];
+}
+
 export interface BoardItemRecord {
   id: string;
   teamSlug: string;

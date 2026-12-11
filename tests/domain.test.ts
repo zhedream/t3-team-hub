@@ -451,4 +451,190 @@ describe('HubService core domain', () => {
     assert.ok(tl.byProject.some((p) => p.projectSlug === 'acme-web'));
     assert.ok(tl.byProject.some((p) => p.projectSlug === 'ops-console'));
   });
+
+  it('auto-advances prior chain rounds, cascades close/resolve, aggregates by chain, and cleans legacy zombies', () => {
+    hub.upsertTeam({ slug: 'app/main', projectSlugs: ['app'], defaultBranch: 'main' });
+    hub.upsertTeam({ slug: 'ops/main', projectSlugs: ['ops'], defaultBranch: 'main' });
+
+    // R1 created -> open, with custom resolutionNote added while acked
+    const r1 = hub.createHandoff({
+      type: '派活',
+      fromTeamSlug: 'app/main',
+      fromRoleKey: 'lead',
+      toTeamSlug: 'app/main',
+      toRoleKey: 'assistant',
+      title: '审查 OAuth 清理逻辑',
+      summary: '首轮提交待审',
+      body: 'R1 body',
+    });
+    hub.updateHandoff({ id: r1.handoff.id, status: 'acked', resolutionNote: '已接单开始复现' });
+
+    // R2 continues R1 -> R1 auto-advances to resolved while preserving custom note!
+    const r2 = hub.createHandoff({
+      type: '审查结果',
+      parentId: r1.handoff.id,
+      fromTeamSlug: 'app/main',
+      fromRoleKey: 'assistant',
+      toTeamSlug: 'app/main',
+      toRoleKey: 'lead',
+      verdict: 'changes_requested',
+      summary: '发现 1 个边界问题',
+      body: 'R2 body',
+    });
+    assert.deepEqual(r2.autoResolvedIds, [r1.handoff.id]);
+    const r1AfterR2 = hub.getHandoffRaw(r1.handoff.id);
+    assert.equal(r1AfterR2.status, 'resolved');
+    assert.match(r1AfterR2.resolutionNote, /已接单开始复现/);
+    assert.match(r1AfterR2.resolutionNote, new RegExp(`已由 ${r2.handoff.id} 续接`));
+
+    // Only 1 open chain should be counted in hub_info and team_get.openHandoffs
+    assert.equal(hub.getHubInfo().counts.openHandoffs, 1);
+    assert.equal(hub.getHubInfo().counts.totalChains, 1);
+    const detail = hub.getTeamDetail('app/main');
+    assert.equal(detail.openHandoffs.length, 1);
+    assert.equal(detail.openHandoffs[0]?.id, r2.handoff.id);
+    assert.equal(detail.openHandoffs[0]?.chainMeta?.rootId, r1.handoff.id);
+    assert.equal(detail.openHandoffs[0]?.chainMeta?.rootTitle, '审查 OAuth 清理逻辑');
+    assert.equal(detail.openHandoffs[0]?.chainMeta?.roundCount, 2);
+
+    // R3 continues R2 -> R2 auto-resolves; groupByChain returns 1 grouped row with roundCount=3
+    const r3 = hub.createHandoff({
+      type: '回复',
+      parentId: r2.handoff.id,
+      fromTeamSlug: 'app/main',
+      fromRoleKey: 'lead',
+      toTeamSlug: 'app/main',
+      toRoleKey: 'assistant',
+      verdict: 'pass',
+      summary: '已修复并复测通过',
+      body: 'R3 body',
+    });
+    assert.deepEqual(r3.autoResolvedIds, [r2.handoff.id]);
+    const groupedOpen = hub.listHandoffs({ groupByChain: true, status: ['open', 'acked'], type: '派活' });
+    assert.equal(groupedOpen.length, 1);
+    assert.equal(groupedOpen[0]?.id, r3.handoff.id);
+    assert.equal(groupedOpen[0]?.chainMeta?.roundCount, 3);
+
+    // Closing R3 cascades to entire chain (R1, R2, R3 all closed)
+    const closed = hub.updateHandoff({ id: r3.handoff.id, status: 'closed', resolutionNote: '确认结案' });
+    assert.equal(closed.status, 'closed');
+    assert.equal(closed.cascadedIds.length, 2);
+    assert.equal(hub.getHandoffRaw(r1.handoff.id).status, 'closed');
+    assert.equal(hub.getHandoffRaw(r2.handoff.id).status, 'closed');
+    assert.equal(hub.getHubInfo().counts.openHandoffs, 0);
+
+    // Test cascadeChain=false keeps prior rounds untouched
+    const b1 = hub.createHandoff({
+      type: '讨论',
+      fromTeamSlug: 'app/main',
+      fromRoleKey: 'lead',
+      toTeamSlug: 'ops/main',
+      toRoleKey: 'lead',
+      summary: '跨队讨论',
+      body: 'b1',
+    });
+    const b2 = hub.createHandoff({
+      type: '回复',
+      parentId: b1.handoff.id,
+      fromTeamSlug: 'ops/main',
+      fromRoleKey: 'lead',
+      toTeamSlug: 'app/main',
+      toRoleKey: 'lead',
+      summary: '跨队回复',
+      body: 'b2',
+    });
+    hub.updateHandoff({ id: b2.handoff.id, status: 'closed', cascadeChain: false });
+    assert.equal(hub.getHandoffRaw(b2.handoff.id).status, 'closed');
+    assert.equal(hub.getHandoffRaw(b1.handoff.id).status, 'resolved'); // not forced to closed
+
+    // Simulate historical zombie rows directly in SQLite (R1=open, R2=acked while R3=resolved)
+    hub.db.prepare("UPDATE handoffs SET status = 'open' WHERE id = ?").run(r1.handoff.id);
+    hub.db.prepare("UPDATE handoffs SET status = 'acked' WHERE id = ?").run(r2.handoff.id);
+    hub.db.prepare("UPDATE handoffs SET status = 'resolved' WHERE id = ?").run(r3.handoff.id);
+
+    // Chain-head open count STILL sees 0 active chains even before zombie cleanup!
+    assert.equal(hub.getHubInfo().counts.openHandoffs, 0);
+
+    const dry = hub.cleanupZombieHandoffs({ dryRun: true });
+    assert.equal(dry.dryRun, true);
+    assert.equal(dry.affectedCount, 2);
+    assert.equal(hub.getHandoffRaw(r1.handoff.id).status, 'open'); // untouched by dryRun
+
+    const cleaned = hub.cleanupZombieHandoffs({ dryRun: false });
+    assert.equal(cleaned.dryRun, false);
+    assert.equal(cleaned.affectedCount, 2);
+    assert.equal(hub.getHandoffRaw(r1.handoff.id).status, 'resolved');
+    assert.equal(hub.getHandoffRaw(r2.handoff.id).status, 'resolved');
+
+    // Second run is strictly idempotent
+    const second = hub.cleanupZombieHandoffs({ dryRun: false });
+    assert.equal(second.affectedCount, 0);
+
+    // Regression B1 & B2: Forked sibling branches & restricted-role cascade boundary
+    hub.upsertMember({
+      teamSlug: 'app/main',
+      roleKey: 'reviewer',
+      seatType: 'permanent',
+      binding: { environmentId: 'e1', threadId: 'th-rev' },
+    });
+    const f1 = hub.createHandoff({
+      type: '派活',
+      fromTeamSlug: 'app/main',
+      fromRoleKey: 'manager',
+      toTeamSlug: 'app/main',
+      toRoleKey: 'lead',
+      summary: '根任务（无 reviewer 参与）',
+      body: 'root',
+    });
+    const f2a = hub.createHandoff({
+      type: '派活',
+      parentId: f1.handoff.id,
+      fromTeamSlug: 'app/main',
+      fromRoleKey: 'lead',
+      toTeamSlug: 'app/main',
+      toRoleKey: 'assistant',
+      summary: '并行分支 R2a',
+      body: 'branch a',
+    });
+    const f2b = hub.createHandoff({
+      type: '待审',
+      parentId: f1.handoff.id,
+      fromTeamSlug: 'app/main',
+      fromRoleKey: 'lead',
+      toTeamSlug: 'app/main',
+      toRoleKey: 'reviewer',
+      summary: '并行分支 R2b',
+      body: 'branch b',
+    });
+    // f1 was auto-resolved by f2a; both sibling R2a and R2b MUST remain open
+    assert.equal(hub.getHandoffRaw(f1.handoff.id).status, 'resolved');
+    assert.equal(hub.getHandoffRaw(f2a.handoff.id).status, 'open');
+    assert.equal(hub.getHandoffRaw(f2b.handoff.id).status, 'open');
+
+    // cleanupZombieHandoffs MUST NOT close active sibling leaf f2a!
+    const forkCleanup = hub.cleanupZombieHandoffs({ dryRun: true });
+    assert.equal(forkCleanup.affectedCount, 0);
+
+    // Resolving f2b MUST NOT resolve sibling f2a (same round, different branch)
+    hub.updateHandoff({
+      id: f2b.handoff.id,
+      status: 'resolved',
+      actor: { teamSlug: 'app/main', roleKey: 'reviewer' },
+    });
+    assert.equal(hub.getHandoffRaw(f2b.handoff.id).status, 'resolved');
+    assert.equal(hub.getHandoffRaw(f2a.handoff.id).status, 'open');
+
+    // Restricted role `reviewer` closing f2b MUST NOT cascade-close f1 or f2a where reviewer is NOT a participant!
+    const revClose = hub.updateHandoff({
+      id: f2b.handoff.id,
+      status: 'closed',
+      actor: { teamSlug: 'app/main', roleKey: 'reviewer' },
+    });
+    assert.equal(revClose.status, 'closed');
+    assert.deepEqual(revClose.cascadedIds, []);
+    assert.ok(revClose.skippedIds.includes(f1.handoff.id));
+    assert.ok(revClose.skippedIds.includes(f2a.handoff.id));
+    assert.equal(hub.getHandoffRaw(f1.handoff.id).status, 'resolved');
+    assert.equal(hub.getHandoffRaw(f2a.handoff.id).status, 'open');
+  });
 });

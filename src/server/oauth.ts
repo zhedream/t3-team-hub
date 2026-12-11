@@ -3,6 +3,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { HubError, nowIso } from '../types.js';
 
 export type OAuthScope = 'readwrite' | 'readonly';
+export type OAuthSessionStatus = 'active' | 'revoked' | 'expired';
+export type OAuthClientStatus = 'active' | 'revoked' | 'orphan';
 
 export interface OAuthClientRecord {
   clientId: string;
@@ -12,6 +14,18 @@ export interface OAuthClientRecord {
   grantTypes: string[];
   tokenEndpointAuthMethod: string;
   createdAt: string;
+}
+
+export interface OAuthClientSummary {
+  clientId: string;
+  clientName: string;
+  redirectUris: string[];
+  tokenEndpointAuthMethod: string;
+  createdAt: string;
+  status: OAuthClientStatus;
+  activeSessionCount: number;
+  totalSessionCount: number;
+  lastUsedAt: string | null;
 }
 
 export interface OAuthSessionSummary {
@@ -24,11 +38,13 @@ export interface OAuthSessionSummary {
   refreshExpiresAt: string | null;
   lastUsedAt: string | null;
   revoked: boolean;
+  status: OAuthSessionStatus;
 }
 
 const ACCESS_TOKEN_TTL_SECONDS = 24 * 3600; // 24 hours
 const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600; // 30 days
 const AUTH_CODE_TTL_SECONDS = 120; // 2 minutes
+const ORPHAN_CLIENT_GC_AGE_MS = 24 * 3600 * 1000; // 24 hours
 
 function sha256Hex(raw: string): string {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
@@ -95,6 +111,22 @@ export class OAuthService {
     this.db = db;
   }
 
+  private withTransaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const res = fn();
+      this.db.exec('COMMIT');
+      return res;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+  }
+
   getProtectedResourceMetadata(baseUrl: string) {
     const clean = baseUrl.replace(/\/+$/, '');
     return {
@@ -150,6 +182,10 @@ export class OAuthService {
       Array.isArray(input.grant_types) && input.grant_types.length > 0
         ? input.grant_types.filter((g): g is string => typeof g === 'string')
         : ['authorization_code', 'refresh_token'];
+
+    // Opportunistically garbage-collect abandoned orphan clients older than 24h
+    // (never touches recent clients, clients with tokens, or clients with live auth codes).
+    this.purgeOrphanClients({ minAgeMs: ORPHAN_CLIENT_GC_AGE_MS });
 
     const clientId = `thc_${crypto.randomBytes(16).toString('hex')}`;
     const clientSecret = authMethod === 'none' ? undefined : `thcs_${crypto.randomBytes(24).toString('hex')}`;
@@ -449,61 +485,259 @@ export class OAuthService {
     return { revokedCount: Number(res.changes) };
   }
 
+  deleteRevokedFamily(familyId: string): { deleted: boolean; familyId: string; deletedTokens: number } {
+    const now = nowIso();
+    return this.withTransaction(() => {
+      const total = (
+        this.db.prepare('SELECT COUNT(*) AS c FROM oauth_tokens WHERE family_id = ?').get(familyId) as { c: number }
+      ).c;
+      if (total === 0) {
+        throw new HubError(404, 'OAUTH_SESSION_NOT_FOUND', `OAuth session not found: ${familyId}`);
+      }
+      const active = (
+        this.db
+          .prepare('SELECT COUNT(*) AS c FROM oauth_tokens WHERE family_id = ? AND revoked_at IS NULL AND expires_at > ?')
+          .get(familyId, now) as { c: number }
+      ).c;
+      if (active > 0) {
+        throw new HubError(
+          409,
+          'OAUTH_SESSION_ACTIVE',
+          `Cannot delete active OAuth session "${familyId}"; revoke it first.`,
+        );
+      }
+      const res = this.db.prepare('DELETE FROM oauth_tokens WHERE family_id = ?').run(familyId);
+      return { deleted: true, familyId, deletedTokens: Number(res.changes) };
+    });
+  }
+
+  purgeRevokedSessions(): { deletedFamilies: number; deletedTokens: number; deletedCodes: number } {
+    const now = nowIso();
+    return this.withTransaction(() => {
+      const inactiveFamilies = this.db
+        .prepare(
+          `SELECT DISTINCT t.family_id
+           FROM oauth_tokens t
+           WHERE NOT EXISTS (
+             SELECT 1 FROM oauth_tokens t2
+             WHERE t2.family_id = t.family_id AND t2.revoked_at IS NULL AND t2.expires_at > ?
+           )`,
+        )
+        .all(now) as Array<{ family_id: string }>;
+
+      let deletedTokens = 0;
+      const delStmt = this.db.prepare('DELETE FROM oauth_tokens WHERE family_id = ?');
+      for (const row of inactiveFamilies) {
+        deletedTokens += Number(delStmt.run(row.family_id).changes);
+      }
+      const codeRes = this.db
+        .prepare('DELETE FROM oauth_codes WHERE used_at IS NOT NULL OR expires_at <= ?')
+        .run(now);
+      return {
+        deletedFamilies: inactiveFamilies.length,
+        deletedTokens,
+        deletedCodes: Number(codeRes.changes),
+      };
+    });
+  }
+
+  deleteClient(clientId: string): { deleted: boolean; clientId: string; deletedTokens: number } {
+    const now = nowIso();
+    return this.withTransaction(() => {
+      const exists = this.db.prepare('SELECT client_id FROM oauth_clients WHERE client_id = ?').get(clientId);
+      if (!exists) {
+        throw new HubError(404, 'OAUTH_CLIENT_NOT_FOUND', `OAuth client not found: ${clientId}`);
+      }
+      const active = (
+        this.db
+          .prepare('SELECT COUNT(*) AS c FROM oauth_tokens WHERE client_id = ? AND revoked_at IS NULL AND expires_at > ?')
+          .get(clientId, now) as { c: number }
+      ).c;
+      if (active > 0) {
+        throw new HubError(
+          409,
+          'OAUTH_CLIENT_ACTIVE',
+          `Cannot delete OAuth client "${clientId}" while it has active sessions; revoke its sessions first.`,
+        );
+      }
+      const inFlightCodes = (
+        this.db
+          .prepare('SELECT COUNT(*) AS c FROM oauth_codes WHERE client_id = ? AND used_at IS NULL AND expires_at > ?')
+          .get(clientId, now) as { c: number }
+      ).c;
+      if (inFlightCodes > 0) {
+        throw new HubError(
+          409,
+          'OAUTH_CLIENT_IN_FLIGHT',
+          `Cannot delete OAuth client "${clientId}" while an authorization flow is in progress.`,
+        );
+      }
+      this.db.prepare('DELETE FROM oauth_codes WHERE client_id = ?').run(clientId);
+      const tokRes = this.db.prepare('DELETE FROM oauth_tokens WHERE client_id = ?').run(clientId);
+      this.db.prepare('DELETE FROM oauth_clients WHERE client_id = ?').run(clientId);
+      return { deleted: true, clientId, deletedTokens: Number(tokRes.changes) };
+    });
+  }
+
+  purgeOrphanClients(opts: { minAgeMs?: number } = {}): { deletedClients: number; deletedClientIds: string[] } {
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const minAgeMs = Math.max(opts.minAgeMs ?? 0, 0);
+    const cutoff = new Date(nowMs - minAgeMs).toISOString();
+
+    return this.withTransaction(() => {
+      const orphans = this.db
+        .prepare(
+          `SELECT oc.client_id
+           FROM oauth_clients oc
+           WHERE oc.created_at <= ?
+             AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.client_id = oc.client_id)
+             AND NOT EXISTS (
+               SELECT 1 FROM oauth_codes c
+               WHERE c.client_id = oc.client_id AND c.used_at IS NULL AND c.expires_at > ?
+             )`,
+        )
+        .all(cutoff, now) as Array<{ client_id: string }>;
+
+      if (orphans.length === 0) {
+        return { deletedClients: 0, deletedClientIds: [] };
+      }
+
+      const delCodes = this.db.prepare('DELETE FROM oauth_codes WHERE client_id = ?');
+      const delClient = this.db.prepare('DELETE FROM oauth_clients WHERE client_id = ?');
+      const deletedClientIds: string[] = [];
+      for (const row of orphans) {
+        delCodes.run(row.client_id);
+        delClient.run(row.client_id);
+        deletedClientIds.push(row.client_id);
+      }
+      return { deletedClients: deletedClientIds.length, deletedClientIds };
+    });
+  }
+
   listClientsAndSessions(): {
-    clients: Array<{
-      clientId: string;
-      clientName: string;
-      redirectUris: string[];
-      tokenEndpointAuthMethod: string;
-      createdAt: string;
-    }>;
+    clients: OAuthClientSummary[];
     sessions: OAuthSessionSummary[];
   } {
+    const nowMs = Date.now();
     const clientRows = this.db
       .prepare('SELECT * FROM oauth_clients ORDER BY created_at DESC')
       .all() as Array<Record<string, unknown>>;
-    const clients = clientRows.map((r) => ({
-      clientId: String(r.client_id),
-      clientName: String(r.client_name ?? ''),
-      redirectUris: JSON.parse(String(r.redirect_uris_json || '[]')) as string[],
-      tokenEndpointAuthMethod: String(r.token_endpoint_auth_method || 'none'),
-      createdAt: String(r.created_at),
-    }));
 
     const tokenRows = this.db
-      .prepare('SELECT * FROM oauth_tokens ORDER BY created_at DESC LIMIT 200')
+      .prepare('SELECT * FROM oauth_tokens ORDER BY created_at DESC')
       .all() as Array<Record<string, unknown>>;
 
-    const byFamily = new Map<string, OAuthSessionSummary>();
-    for (const r of tokenRows) {
-      const fam = String(r.family_id);
-      const existing = byFamily.get(fam) ?? {
-        familyId: fam,
-        clientId: String(r.client_id),
-        clientName: String(r.client_name ?? ''),
-        scope: (r.scope as OAuthScope) || 'readwrite',
-        createdAt: String(r.created_at),
-        accessExpiresAt: null,
-        refreshExpiresAt: null,
-        lastUsedAt: null,
-        revoked: true,
-      };
-      if (r.token_kind === 'access' && !existing.accessExpiresAt) {
-        existing.accessExpiresAt = String(r.expires_at);
-      }
-      if (r.token_kind === 'refresh' && !existing.refreshExpiresAt) {
-        existing.refreshExpiresAt = String(r.expires_at);
-      }
-      if (r.last_used_at && (!existing.lastUsedAt || String(r.last_used_at) > existing.lastUsedAt)) {
-        existing.lastUsedAt = String(r.last_used_at);
-      }
-      if (!r.revoked_at && new Date(String(r.expires_at)).getTime() > Date.now()) {
-        existing.revoked = false;
-      }
-      byFamily.set(fam, existing);
+    interface FamilyAcc {
+      summary: OAuthSessionSummary;
+      hasActive: boolean;
+      hasUnrevokedExpired: boolean;
     }
 
-    return { clients, sessions: Array.from(byFamily.values()) };
+    const byFamily = new Map<string, FamilyAcc>();
+    for (const r of tokenRows) {
+      const fam = String(r.family_id);
+      let acc = byFamily.get(fam);
+      if (!acc) {
+        acc = {
+          summary: {
+            familyId: fam,
+            clientId: String(r.client_id),
+            clientName: String(r.client_name ?? ''),
+            scope: (r.scope as OAuthScope) || 'readwrite',
+            createdAt: String(r.created_at),
+            accessExpiresAt: null,
+            refreshExpiresAt: null,
+            lastUsedAt: null,
+            revoked: true,
+            status: 'revoked',
+          },
+          hasActive: false,
+          hasUnrevokedExpired: false,
+        };
+        byFamily.set(fam, acc);
+      }
+      const s = acc.summary;
+      if (String(r.created_at) < s.createdAt) {
+        s.createdAt = String(r.created_at);
+      }
+      if (r.token_kind === 'access' && !s.accessExpiresAt) {
+        s.accessExpiresAt = String(r.expires_at);
+      }
+      if (r.token_kind === 'refresh' && !s.refreshExpiresAt) {
+        s.refreshExpiresAt = String(r.expires_at);
+      }
+      if (r.last_used_at && (!s.lastUsedAt || String(r.last_used_at) > s.lastUsedAt)) {
+        s.lastUsedAt = String(r.last_used_at);
+      }
+      const isExpired = new Date(String(r.expires_at)).getTime() <= nowMs;
+      if (!r.revoked_at && !isExpired) {
+        acc.hasActive = true;
+      } else if (!r.revoked_at && isExpired) {
+        acc.hasUnrevokedExpired = true;
+      }
+    }
+
+    const clientStats = new Map<
+      string,
+      { activeSessionCount: number; totalSessionCount: number; lastUsedAt: string | null }
+    >();
+    const sessions: OAuthSessionSummary[] = [];
+
+    for (const acc of byFamily.values()) {
+      const s = acc.summary;
+      if (acc.hasActive) {
+        s.status = 'active';
+        s.revoked = false;
+      } else if (acc.hasUnrevokedExpired) {
+        s.status = 'expired';
+        s.revoked = true;
+      } else {
+        s.status = 'revoked';
+        s.revoked = true;
+      }
+      sessions.push(s);
+
+      const cs = clientStats.get(s.clientId) ?? {
+        activeSessionCount: 0,
+        totalSessionCount: 0,
+        lastUsedAt: null,
+      };
+      cs.totalSessionCount += 1;
+      if (s.status === 'active') cs.activeSessionCount += 1;
+      if (s.lastUsedAt && (!cs.lastUsedAt || s.lastUsedAt > cs.lastUsedAt)) {
+        cs.lastUsedAt = s.lastUsedAt;
+      }
+      clientStats.set(s.clientId, cs);
+    }
+
+    const clients: OAuthClientSummary[] = clientRows.map((r) => {
+      const clientId = String(r.client_id);
+      const cs = clientStats.get(clientId);
+      const activeSessionCount = cs?.activeSessionCount ?? 0;
+      const totalSessionCount = cs?.totalSessionCount ?? 0;
+      const status: OAuthClientStatus =
+        activeSessionCount > 0 ? 'active' : totalSessionCount > 0 ? 'revoked' : 'orphan';
+      return {
+        clientId,
+        clientName: String(r.client_name ?? ''),
+        redirectUris: JSON.parse(String(r.redirect_uris_json || '[]')) as string[],
+        tokenEndpointAuthMethod: String(r.token_endpoint_auth_method || 'none'),
+        createdAt: String(r.created_at),
+        status,
+        activeSessionCount,
+        totalSessionCount,
+        lastUsedAt: cs?.lastUsedAt ?? null,
+      };
+    });
+
+    // Keep active sessions prioritized ahead of revoked/expired ones so active sessions are never clipped by limit
+    sessions.sort((a, b) => {
+      if (a.revoked !== b.revoked) return a.revoked ? 1 : -1;
+      return b.createdAt.localeCompare(a.createdAt);
+    });
+
+    return { clients, sessions: sessions.slice(0, 200) };
   }
 }
 

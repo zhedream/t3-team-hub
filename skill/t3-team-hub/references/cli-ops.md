@@ -145,7 +145,8 @@ teamhub inspect <teamhub.db | backupDir | backup.tar.gz | mergedDir>
 
 ```powershell
 teamhub teams [-p <profile>]
-teamhub handoffs [--open] [--team <slug>] [-p <profile>]
+teamhub handoffs [--open] [--grouped] [--team <slug>] [-p <profile>]
+teamhub cleanup-zombies [--dry-run] [-p <profile>]   # 幂等清理已有后续轮次的历史僵尸交接单
 teamhub timeline --from 2026-12-07 --until 2026-12-11 [-p <profile>]
 
 # 默认以标准目录符号链接（Windows 优先 SymbolicLink，未开开发者模式时自动回退 Junction）挂载到 ~/.agents/skills/t3-team-hub，仓库更新自动生效

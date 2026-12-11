@@ -349,4 +349,191 @@ describe('Dual Auth: MCP OAuth 2.1 (PKCE + DCR + Refresh + Revoke) alongside Sta
     });
     assert.equal(afterRev.status, 401);
   });
+
+  it('tracks client status/lastUsedAt, deletes revoked sessions & orphan clients, guards active ones, and GCs 24h orphans', async () => {
+    const redirectUri = 'http://127.0.0.1:45555/cb';
+    const registerOne = async (name: string) => {
+      const res = await fetch(`${running.url}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_name: name, redirect_uris: [redirectUri] }),
+      });
+      assert.equal(res.status, 201);
+      return ((await res.json()) as { client_id: string }).client_id;
+    };
+
+    const activeClientId = await registerOne('Active Client');
+    const orphanClientId = await registerOne('Abandoned Orphan');
+    const inFlightClientId = await registerOne('In-Flight Auth Code Client');
+    const staleOrphanId = await registerOne('Stale 48h Orphan');
+
+    // Backdate staleOrphanId by 48 hours to verify 24h on-demand GC during next /oauth/register
+    const oldTs = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+    hub.db.prepare('UPDATE oauth_clients SET created_at = ? WHERE client_id = ?').run(oldTs, staleOrphanId);
+
+    // Give inFlightClientId an active unused authorization code (should NOT be purged as orphan)
+    const inFlightPkce = makePkcePair();
+    const inFlightAuth = await fetch(`${running.url}/oauth/authorize`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: inFlightClientId,
+        redirect_uri: redirectUri,
+        code_challenge: inFlightPkce.challenge,
+        code_challenge_method: 'S256',
+        scope: 'readwrite',
+        decision: 'approve',
+        hub_token: rwToken,
+      }),
+    });
+    assert.equal(inFlightAuth.status, 302);
+
+    // Complete full OAuth flow for activeClientId and use token once to populate lastUsedAt
+    const activePkce = makePkcePair();
+    const approveRes = await fetch(`${running.url}/oauth/authorize`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: activeClientId,
+        redirect_uri: redirectUri,
+        code_challenge: activePkce.challenge,
+        code_challenge_method: 'S256',
+        scope: 'readwrite',
+        decision: 'approve',
+        hub_token: rwToken,
+      }),
+    });
+    const code = new URL(approveRes.headers.get('location')!).searchParams.get('code')!;
+    const tok = (await (
+      await fetch(`${running.url}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          client_id: activeClientId,
+          redirect_uri: redirectUri,
+          code_verifier: activePkce.verifier,
+        }),
+      })
+    ).json()) as { access_token: string };
+    assert.equal(
+      (await fetch(`${running.url}/api/v1/info`, { headers: { Authorization: `Bearer ${tok.access_token}` } })).status,
+      200,
+    );
+
+    // Triggering another DCR automatically GCs the 48h stale orphan, while keeping fresh orphans
+    const freshClientId = await registerOne('Fresh Client');
+    const list1 = (await (
+      await fetch(`${running.url}/api/v1/oauth/clients`, {
+        headers: { Authorization: `Bearer ${rwToken}` },
+      })
+    ).json()) as {
+      clients: Array<{ clientId: string; status: string; lastUsedAt: string | null }>;
+      sessions: Array<{ familyId: string; clientId: string; status: string; revoked: boolean }>;
+    };
+    assert.equal(list1.clients.some((c) => c.clientId === staleOrphanId), false);
+    const activeClientRow = list1.clients.find((c) => c.clientId === activeClientId)!;
+    assert.equal(activeClientRow.status, 'active');
+    assert.ok(activeClientRow.lastUsedAt);
+    assert.equal(list1.clients.find((c) => c.clientId === orphanClientId)?.status, 'orphan');
+
+    const activeFamilyId = list1.sessions[0]!.familyId;
+
+    // Readonly token cannot delete sessions or purge orphans
+    assert.equal(
+      (
+        await fetch(`${running.url}/api/v1/oauth/purge-orphans`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${roToken}` },
+        })
+      ).status,
+      403,
+    );
+
+    // Active session & active client cannot be deleted directly (409)
+    assert.equal(
+      (
+        await fetch(`${running.url}/api/v1/oauth/sessions/${encodeURIComponent(activeFamilyId)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${rwToken}` },
+        })
+      ).status,
+      409,
+    );
+    assert.equal(
+      (
+        await fetch(`${running.url}/api/v1/oauth/clients/${encodeURIComponent(activeClientId)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${rwToken}` },
+        })
+      ).status,
+      409,
+    );
+    // Client with an unexpired in-flight auth code also cannot be deleted (409)
+    assert.equal(
+      (
+        await fetch(`${running.url}/api/v1/oauth/clients/${encodeURIComponent(inFlightClientId)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${rwToken}` },
+        })
+      ).status,
+      409,
+    );
+    // Malformed URL percent-encoding returns 400 instead of 500
+    assert.equal(
+      (
+        await fetch(`${running.url}/api/v1/oauth/clients/%E0%A4%A`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${rwToken}` },
+        })
+      ).status,
+      400,
+    );
+
+    // Purge orphans deletes abandoned orphans (orphanClientId + freshClientId) but protects active & in-flight code clients
+    const purgeOrphRes = (await (
+      await fetch(`${running.url}/api/v1/oauth/purge-orphans`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${rwToken}`, 'Content-Type': 'application/json' },
+        body: '{}',
+      })
+    ).json()) as { deletedClients: number; deletedClientIds: string[] };
+    assert.equal(purgeOrphRes.deletedClients, 2);
+    assert.ok(purgeOrphRes.deletedClientIds.includes(orphanClientId));
+    assert.ok(purgeOrphRes.deletedClientIds.includes(freshClientId));
+    assert.equal(purgeOrphRes.deletedClientIds.includes(inFlightClientId), false);
+
+    // Revoke active session -> status becomes revoked -> can delete session and then client
+    await fetch(`${running.url}/api/v1/oauth/revoke-family`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${rwToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ familyId: activeFamilyId }),
+    });
+    const listAfterRevoke = (await (
+      await fetch(`${running.url}/api/v1/oauth/clients`, { headers: { Authorization: `Bearer ${rwToken}` } })
+    ).json()) as { clients: Array<{ clientId: string; status: string }>; sessions: Array<{ status: string }> };
+    assert.equal(listAfterRevoke.sessions[0]?.status, 'revoked');
+    assert.equal(listAfterRevoke.clients.find((c) => c.clientId === activeClientId)?.status, 'revoked');
+
+    const delSessRes = await fetch(`${running.url}/api/v1/oauth/sessions/${encodeURIComponent(activeFamilyId)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${rwToken}` },
+    });
+    assert.equal(delSessRes.status, 200);
+
+    const delClientRes = await fetch(`${running.url}/api/v1/oauth/clients/${encodeURIComponent(activeClientId)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${rwToken}` },
+    });
+    assert.equal(delClientRes.status, 200);
+
+    const listFinal = (await (
+      await fetch(`${running.url}/api/v1/oauth/clients`, { headers: { Authorization: `Bearer ${rwToken}` } })
+    ).json()) as { clients: Array<{ clientId: string }>; sessions: unknown[] };
+    assert.equal(listFinal.sessions.length, 0);
+    assert.equal(listFinal.clients.some((c) => c.clientId === activeClientId), false);
+  });
 });

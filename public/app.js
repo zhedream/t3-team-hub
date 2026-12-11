@@ -1,20 +1,48 @@
 const TOKEN_KEY = 't3_team_hub_token';
 
+const HANDOFF_TYPES = [
+  '派活',
+  '待审',
+  '审查结果',
+  '讨论',
+  '回复',
+  '交接',
+  '接棒',
+  '合并',
+  '决策',
+  '规则更新',
+  '阻塞',
+];
+
 const state = {
   token: localStorage.getItem(TOKEN_KEY) || '',
   authRole: 'readwrite',
   view: 'overview',
   selectedTeam: null,
   info: null,
+  handoffFilters: {
+    mode: 'chain', // 'chain' | 'flat'
+    status: '',
+    project: '',
+    team: '',
+    type: '',
+  },
+  timelineRange: {
+    from: '',
+    until: '',
+  },
+  oauthFilters: {
+    showRevoked: false,
+  },
 };
 
-// Support one-click open with ?token=... and immediately remove from URL bar
+// Support one-click open with ?token=... and immediately remove from URL bar (preserving hash!)
 const urlParams = new URLSearchParams(window.location.search);
 if (urlParams.get('token')) {
   state.token = urlParams.get('token');
   localStorage.setItem(TOKEN_KEY, state.token);
   urlParams.delete('token');
-  const nextUrl = `${window.location.pathname}${urlParams.toString() ? '?' + urlParams.toString() : ''}`;
+  const nextUrl = `${window.location.pathname}${urlParams.toString() ? '?' + urlParams.toString() : ''}${window.location.hash || ''}`;
   window.history.replaceState({}, '', nextUrl);
 }
 
@@ -51,12 +79,35 @@ function fmtSize(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function shortId(id, head = 10, tail = 6) {
+  const s = String(id || '');
+  if (s.length <= head + tail + 2) return s;
+  return `${s.slice(0, head)}…${s.slice(-tail)}`;
+}
+
 function toast(msg) {
   const div = document.createElement('div');
   div.className = 'toast';
   div.textContent = msg;
   document.body.appendChild(div);
   setTimeout(() => div.remove(), 2600);
+}
+
+async function copyText(text, label = '已复制') {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(label);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    toast(label);
+  }
 }
 
 function renderMarkdownLite(md) {
@@ -109,9 +160,191 @@ function statusPill(status) {
     in_progress: 'pill-blue',
     review: 'pill-yellow',
     done: 'pill-green',
+    revoked: 'pill-muted',
+    expired: 'pill-muted',
+    orphan: 'pill-yellow',
   };
-  return `<span class="pill ${map[status] || 'pill-muted'}">${esc(status)}</span>`;
+  const labelMap = {
+    active: '活跃',
+    revoked: '已撤销',
+    expired: '已过期',
+    orphan: '未授权孤儿',
+  };
+  return `<span class="pill ${map[status] || 'pill-muted'}">${esc(labelMap[status] || status)}</span>`;
 }
+
+function formatFlowHtml(h) {
+  const fromTeam = h.fromTeamSlug || '';
+  const toTeam = h.toTeamSlug || '';
+  if (!fromTeam) {
+    return `<div class="flow-cell"><span class="pill pill-muted">guest</span> ${esc(h.fromRoleKey)} → <span class="flow-team">${esc(toTeam)}/</span>${esc(h.toRoleKey)}</div>`;
+  }
+  if (fromTeam === toTeam) {
+    return `<div class="flow-cell"><span class="flow-team">[${esc(toTeam)}]</span><br/>${esc(h.fromRoleKey)} → ${esc(h.toRoleKey)}</div>`;
+  }
+  return `<div class="flow-cell"><span class="pill pill-purple">跨队</span> ${esc(fromTeam)}/${esc(h.fromRoleKey)} → ${esc(toTeam)}/${esc(h.toRoleKey)}</div>`;
+}
+
+function formatFlowInline(h) {
+  const fromTeam = h.fromTeamSlug || '';
+  const toTeam = h.toTeamSlug || '';
+  if (!fromTeam) {
+    return `<span class="pill pill-muted">guest</span> <span class="mono">${esc(h.fromRoleKey)} → ${esc(toTeam)}/${esc(h.toRoleKey)}</span>`;
+  }
+  if (fromTeam === toTeam) {
+    return `<span class="mono muted">[${esc(toTeam)}]</span> <span class="mono">${esc(h.fromRoleKey)} → ${esc(h.toRoleKey)}</span>`;
+  }
+  return `<span class="pill pill-purple">跨队</span> <span class="mono">${esc(fromTeam)}/${esc(h.fromRoleKey)} → ${esc(toTeam)}/${esc(h.toRoleKey)}</span>`;
+}
+
+// ==================== NATIVE URL HASH ROUTER ====================
+
+const STATIC_VIEWS = new Set(['overview', 'handoffs', 'timeline', 'global-docs', 'leases', 'oauth']);
+
+function encodeTeamPath(slug) {
+  return String(slug || '')
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
+function decodeTeamPath(raw) {
+  return String(raw || '')
+    .split('/')
+    .map((seg) => {
+      try {
+        return decodeURIComponent(seg);
+      } catch {
+        return seg;
+      }
+    })
+    .join('/');
+}
+
+function buildHashFromState() {
+  if (state.view === 'team' && state.selectedTeam) {
+    return `#/team/${encodeTeamPath(state.selectedTeam)}`;
+  }
+  if (state.view === 'handoffs') {
+    const qs = new URLSearchParams();
+    if (state.handoffFilters.mode === 'flat') qs.set('view', 'flat');
+    if (state.handoffFilters.status) qs.set('status', state.handoffFilters.status);
+    if (state.handoffFilters.project) qs.set('project', state.handoffFilters.project);
+    if (state.handoffFilters.team) qs.set('team', state.handoffFilters.team);
+    if (state.handoffFilters.type) qs.set('type', state.handoffFilters.type);
+    const s = qs.toString();
+    return `#/handoffs${s ? '?' + s : ''}`;
+  }
+  if (state.view === 'timeline') {
+    const qs = new URLSearchParams();
+    if (state.timelineRange.from) qs.set('from', state.timelineRange.from);
+    if (state.timelineRange.until) qs.set('until', state.timelineRange.until);
+    const s = qs.toString();
+    return `#/timeline${s ? '?' + s : ''}`;
+  }
+  if (state.view === 'oauth') {
+    return state.oauthFilters.showRevoked ? '#/oauth?showRevoked=1' : '#/oauth';
+  }
+  return `#/${STATIC_VIEWS.has(state.view) ? state.view : 'overview'}`;
+}
+
+function applyHashToState(rawHash) {
+  const hash = (rawHash || window.location.hash || '').replace(/^#/, '');
+  const clean = hash.startsWith('/') ? hash.slice(1) : hash;
+  const qIdx = clean.indexOf('?');
+  const routePath = (qIdx >= 0 ? clean.slice(0, qIdx) : clean).replace(/\/+$/, '');
+  const qs = new URLSearchParams(qIdx >= 0 ? clean.slice(qIdx + 1) : '');
+
+  if (!routePath || routePath === 'overview') {
+    state.view = 'overview';
+    state.selectedTeam = null;
+    return;
+  }
+  if (routePath.startsWith('team/')) {
+    const slug = decodeTeamPath(routePath.slice('team/'.length));
+    if (slug) {
+      state.view = 'team';
+      state.selectedTeam = slug;
+      return;
+    }
+  }
+  if (routePath === 'handoffs') {
+    state.view = 'handoffs';
+    state.selectedTeam = null;
+    state.handoffFilters = {
+      mode: qs.get('view') === 'flat' ? 'flat' : 'chain',
+      status: qs.get('status') || '',
+      project: qs.get('project') || '',
+      team: qs.get('team') || '',
+      type: qs.get('type') || '',
+    };
+    return;
+  }
+  if (routePath === 'timeline') {
+    state.view = 'timeline';
+    state.selectedTeam = null;
+    state.timelineRange = {
+      from: qs.get('from') || '',
+      until: qs.get('until') || '',
+    };
+    return;
+  }
+  if (routePath === 'oauth') {
+    state.view = 'oauth';
+    state.selectedTeam = null;
+    state.oauthFilters.showRevoked = qs.get('showRevoked') === '1' || qs.get('showRevoked') === 'true';
+    return;
+  }
+  if (STATIC_VIEWS.has(routePath)) {
+    state.view = routePath;
+    state.selectedTeam = null;
+    return;
+  }
+  state.view = 'overview';
+  state.selectedTeam = null;
+}
+
+let lastSyncedHash = '';
+
+function syncUrlHash({ replace = false } = {}) {
+  const nextHash = buildHashFromState();
+  lastSyncedHash = nextHash;
+  if (window.location.hash === nextHash) return;
+  if (replace) {
+    const nextUrl = `${window.location.pathname}${window.location.search}${nextHash}`;
+    window.history.replaceState({}, '', nextUrl);
+  } else {
+    window.location.hash = nextHash;
+  }
+}
+
+function navigateToView(view, opts = {}) {
+  state.view = view;
+  state.selectedTeam = opts.team || null;
+  if (opts.handoffFilters) {
+    state.handoffFilters = { ...state.handoffFilters, ...opts.handoffFilters };
+  }
+  if (opts.timelineRange) {
+    state.timelineRange = { ...state.timelineRange, ...opts.timelineRange };
+  }
+  if (opts.oauthFilters) {
+    state.oauthFilters = { ...state.oauthFilters, ...opts.oauthFilters };
+  }
+  syncUrlHash({ replace: Boolean(opts.replace) });
+  updateNavActive();
+  return loadCurrentView();
+}
+
+window.addEventListener('hashchange', () => {
+  if (!state.token) return;
+  if (window.location.hash === lastSyncedHash) return;
+  lastSyncedHash = window.location.hash;
+  applyHashToState(window.location.hash);
+  updateNavActive();
+  void loadCurrentView();
+});
+
+// ==================== HTTP CLIENT ====================
 
 async function api(path, opts = {}) {
   const res = await fetch(path, {
@@ -188,10 +421,7 @@ elAuthForm.addEventListener('submit', async (e) => {
 
 document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
   btn.addEventListener('click', () => {
-    state.view = btn.dataset.view;
-    state.selectedTeam = null;
-    updateNavActive();
-    loadCurrentView();
+    void navigateToView(btn.dataset.view);
   });
 });
 
@@ -214,12 +444,19 @@ function updateNavActive() {
 }
 
 async function bootstrap() {
+  applyHashToState(window.location.hash);
+  if (!window.location.hash) {
+    syncUrlHash({ replace: true });
+  } else {
+    lastSyncedHash = window.location.hash;
+  }
   const info = await api('/api/v1/info');
   state.info = info;
   state.authRole = info.authRole || 'readwrite';
   elAuthBadge.textContent = state.authRole === 'readonly' ? '只读连接' : '已连接 (读写)';
   elAuthBadge.className = `pill ${state.authRole === 'readonly' ? 'pill-yellow' : 'pill-green'}`;
   renderSidebarTeams(info.teams || []);
+  updateNavActive();
   await loadCurrentView();
 }
 
@@ -239,10 +476,7 @@ function renderSidebarTeams(teams) {
     .join('');
   elSidebarTeams.querySelectorAll('.nav-item[data-team]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      state.view = 'team';
-      state.selectedTeam = btn.dataset.team;
-      updateNavActive();
-      loadCurrentView();
+      void navigateToView('team', { team: btn.dataset.team });
     });
   });
 }
@@ -252,6 +486,7 @@ async function loadCurrentView() {
     const info = await api('/api/v1/info');
     state.info = info;
     renderSidebarTeams(info.teams || []);
+    updateNavActive();
 
     if (state.view === 'overview') return renderOverview(info);
     if (state.view === 'team' && state.selectedTeam) return await renderTeamView(state.selectedTeam);
@@ -260,12 +495,15 @@ async function loadCurrentView() {
     if (state.view === 'global-docs') return await renderGlobalDocs();
     if (state.view === 'leases') return await renderLeasesAndAssets();
     if (state.view === 'oauth') return await renderOAuthPanel();
+    return renderOverview(info);
   } catch (err) {
     if (err.message !== 'UNAUTHORIZED') {
       elMain.innerHTML = `<div class="card"><div class="error-text">加载失败：${esc(err.message)}</div></div>`;
     }
   }
 }
+
+// ==================== OVERVIEW ====================
 
 function renderOverview(info) {
   const c = info.counts;
@@ -277,8 +515,11 @@ function renderOverview(info) {
     <div class="stats-grid">
       <div class="stat-card"><div class="stat-label">登记项目</div><div class="stat-value">${c.projects}</div></div>
       <div class="stat-card"><div class="stat-label">活跃小队</div><div class="stat-value">${c.activeTeams}</div></div>
-      <div class="stat-card"><div class="stat-label">未闭环交接单</div><div class="stat-value">${c.openHandoffs}</div></div>
-      <div class="stat-card"><div class="stat-label">累计交接单</div><div class="stat-value">${c.totalHandoffs}</div></div>
+      <div class="stat-card clickable" id="stat-open-handoffs" style="cursor:pointer" title="点击查看未闭环交接事项">
+        <div class="stat-label">未闭环事项</div>
+        <div class="stat-value">${c.openHandoffs}</div>
+      </div>
+      <div class="stat-card"><div class="stat-label">累计事项 / 轮次</div><div class="stat-value">${c.totalChains ?? c.totalHandoffs} <span class="muted" style="font-size:14px">/ ${c.totalHandoffs}</span></div></div>
       <div class="stat-card"><div class="stat-label">中心文档</div><div class="stat-value">${c.docs}</div></div>
       <div class="stat-card"><div class="stat-label">附件 / 写租约</div><div class="stat-value">${c.assets} / ${c.branchLeases}</div></div>
     </div>
@@ -298,7 +539,7 @@ function renderOverview(info) {
                       <td><strong>${esc(p.name)}</strong></td>
                       <td class="mono">${esc(p.defaultBranch)}</td>
                       <td class="muted">${esc(p.description || p.repoHint || '-')}</td>
-                      <td class="muted">${fmtTime(p.updatedAt)}</td>
+                      <td class="muted" style="white-space:nowrap">${fmtTime(p.updatedAt)}</td>
                     </tr>`,
                   )
                   .join('')}
@@ -331,15 +572,19 @@ function renderOverview(info) {
       }
     </div>
   `;
+  document.getElementById('stat-open-handoffs')?.addEventListener('click', () => {
+    void navigateToView('handoffs', {
+      handoffFilters: { mode: 'chain', status: 'open,acked', project: '', team: '', type: '' },
+    });
+  });
   elMain.querySelectorAll('[data-open-team]').forEach((tr) => {
     tr.addEventListener('click', () => {
-      state.view = 'team';
-      state.selectedTeam = tr.dataset.openTeam;
-      updateNavActive();
-      loadCurrentView();
+      void navigateToView('team', { team: tr.dataset.openTeam });
     });
   });
 }
+
+// ==================== TEAM DETAIL ====================
 
 async function renderTeamView(slug) {
   const detail = await api(`/api/v1/teams/detail?slug=${encodeURIComponent(slug)}`);
@@ -351,7 +596,7 @@ async function renderTeamView(slug) {
       <td><strong>${esc(r.roleKey)}</strong> <div class="muted" style="font-size:12px">${esc(r.displayName)}</div></td>
       <td>${statusPill(r.status)}${r.replacedByRole ? `<div class="muted" style="font-size:11px">→ ${esc(r.replacedByRole)}</div>` : ''}${r.sponsoredBy ? `<div class="muted" style="font-size:11px">by ${esc(r.sponsoredBy)}</div>` : ''}</td>
       <td class="mono">${b ? `${esc(b.deviceLabel || b.environmentId || '-')}<br/><span class="muted">${esc(b.branch || '-')}</span>` : '-'}</td>
-      <td class="mono">${b?.threadId ? `<span title="${esc(b.threadId)}">${esc(b.threadId.slice(0, 22))}${b.threadId.length > 22 ? '…' : ''}</span>${b.threadLink ? `<br/><button class="btn btn-sm" data-copy="${esc(b.threadLink)}">复制 Link</button>` : ''}` : '-'}</td>
+      <td class="mono">${b?.threadId ? `<span title="${esc(b.threadId)}">${esc(shortId(b.threadId, 16, 6))}</span>${b.threadLink ? `<br/><button class="btn btn-xs" data-copy="${esc(b.threadLink)}">复制 Link</button>` : ''}` : '-'}</td>
       <td class="mono" style="font-size:12px">${esc(b?.modelConfig || '-')}</td>
       <td class="muted" style="font-size:12px">${esc(r.writableScope || b?.workspacePath || '-')}</td>
     </tr>`;
@@ -364,6 +609,7 @@ async function renderTeamView(slug) {
         <div class="muted" style="font-size:12px">URI: <code class="mono">${esc(detail.uri)}</code> · 项目: ${esc(team.projectSlugs.join(', ') || '-')} · 分支: ${esc(team.defaultBranch || '-')}</div>
       </div>
       <div style="display:flex;gap:8px">
+        <button class="btn" id="btn-team-all-handoffs">全部交接单</button>
         <button class="btn" id="btn-binding-history">换班历史</button>
         ${state.authRole === 'readwrite' ? '<button class="btn btn-primary" id="btn-new-team-doc">新建/编辑文档</button>' : ''}
       </div>
@@ -396,8 +642,8 @@ async function renderTeamView(slug) {
     </div>
 
     <div class="card">
-      <div class="card-header"><h3>未闭环交接单 (${openHandoffs.length})</h3></div>
-      ${renderHandoffTable(openHandoffs)}
+      <div class="card-header"><h3>未闭环事项 (${openHandoffs.length})</h3></div>
+      ${renderHandoffChainTable(openHandoffs)}
     </div>
 
     <div class="card">
@@ -442,6 +688,11 @@ async function renderTeamView(slug) {
   `;
 
   bindCommonInteractions(elMain);
+  document.getElementById('btn-team-all-handoffs')?.addEventListener('click', () => {
+    void navigateToView('handoffs', {
+      handoffFilters: { mode: 'chain', status: '', project: '', team: slug, type: '' },
+    });
+  });
   document.getElementById('btn-binding-history')?.addEventListener('click', async () => {
     const res = await api(`/api/v1/members/history?teamSlug=${encodeURIComponent(slug)}`);
     openModal(
@@ -472,20 +723,67 @@ async function renderTeamView(slug) {
   });
 }
 
+// ==================== HANDOFF TABLES & VIEW ====================
+
+function renderHandoffChainTable(items) {
+  if (!items || items.length === 0) {
+    return '<div class="muted">暂无交接事项。</div>';
+  }
+  return `<table class="table">
+    <thead><tr><th style="width:126px">事项 / 轮次</th><th style="width:88px">最新类型</th><th style="width:130px">状态 / 结论</th><th style="width:220px">当前流向</th><th>主题 / 最新进展</th><th style="width:150px">最新时间</th></tr></thead>
+    <tbody>
+      ${items
+        .map((h) => {
+          const cm = h.chainMeta;
+          const rootId = cm?.rootId || h.chainId || h.id;
+          const roundCount = cm?.roundCount || 1;
+          const roundPillClass = roundCount >= 6 ? 'pill-yellow' : 'pill-muted';
+          const roundTitle = roundCount >= 6 ? '该事项已流转 ≥6 轮，建议关注收敛' : `共 ${roundCount} 轮`;
+          const rootTitle = cm?.rootTitle || h.title;
+          const totalAssets = cm?.totalAssets ?? (h.assetIds?.length || 0);
+          return `<tr class="clickable" data-open-handoff="${esc(h.id)}">
+            <td class="mono">
+              <div class="pill-group">
+                <strong>${esc(rootId)}</strong>
+                ${roundCount > 1 ? `<span class="pill ${roundPillClass}" title="${esc(roundTitle)}">${roundCount} 轮</span>` : ''}
+              </div>
+              ${h.id !== rootId ? `<div class="muted" style="font-size:11px;margin-top:2px">最新 ${esc(h.id)}</div>` : ''}
+            </td>
+            <td><span class="pill pill-blue">${esc(h.type)}</span></td>
+            <td><div class="pill-group">${statusPill(h.status)}${h.verdict ? statusPill(h.verdict) : ''}</div></td>
+            <td>${formatFlowHtml(h)}</td>
+            <td>
+              <div class="handoff-title">${esc(rootTitle)}${totalAssets > 0 ? ` <span class="pill pill-purple">📎${totalAssets}</span>` : ''}</div>
+              ${h.summary && h.summary !== rootTitle ? `<div class="handoff-sub">${esc(h.summary)}</div>` : ''}
+            </td>
+            <td class="muted" style="white-space:nowrap">${fmtTime(h.createdAt)}</td>
+          </tr>`;
+        })
+        .join('')}
+    </tbody>
+  </table>`;
+}
+
 function renderHandoffTable(items) {
   if (!items || items.length === 0) {
     return '<div class="muted">暂无交接单。</div>';
   }
   return `<table class="table">
-    <thead><tr><th>ID / 轮次</th><th>类型</th><th>状态 / 结论</th><th>流向</th><th>摘要</th><th>时间</th></tr></thead>
+    <thead><tr><th style="width:130px">ID / 链</th><th style="width:88px">类型</th><th style="width:130px">状态 / 结论</th><th style="width:220px">流向</th><th>摘要</th><th style="width:150px">时间</th></tr></thead>
     <tbody>
       ${items
         .map(
           (h) => `<tr class="clickable" data-open-handoff="${esc(h.id)}">
-            <td class="mono"><strong>${esc(h.id)}</strong>${h.round > 1 ? ` <span class="pill pill-muted">R${h.round}</span>` : ''}</td>
+            <td class="mono">
+              <div class="pill-group">
+                <strong>${esc(h.id)}</strong>
+                ${h.round > 1 ? `<span class="pill pill-muted">R${h.round}</span>` : ''}
+              </div>
+              ${h.chainId && h.chainId !== h.id ? `<div class="muted" style="font-size:11px;margin-top:2px">链 ${esc(h.chainId)}</div>` : ''}
+            </td>
             <td><span class="pill pill-blue">${esc(h.type)}</span></td>
-            <td>${statusPill(h.status)} ${h.verdict ? statusPill(h.verdict) : ''}</td>
-            <td class="mono" style="font-size:12px">${esc(h.fromTeamSlug || 'guest')}/${esc(h.fromRoleKey)} → ${esc(h.toTeamSlug)}/${esc(h.toRoleKey)}</td>
+            <td><div class="pill-group">${statusPill(h.status)}${h.verdict ? statusPill(h.verdict) : ''}</div></td>
+            <td>${formatFlowHtml(h)}</td>
             <td>${esc(h.summary)}${h.assetIds?.length ? ` <span class="pill pill-purple">📎${h.assetIds.length}</span>` : ''}</td>
             <td class="muted" style="white-space:nowrap">${fmtTime(h.createdAt)}</td>
           </tr>`,
@@ -518,31 +816,96 @@ function renderDocTable(docs) {
   </table>`;
 }
 
-async function renderAllHandoffs(filterStatus = '') {
-  const query = filterStatus ? `?status=${encodeURIComponent(filterStatus)}&limit=100` : '?limit=100';
-  const res = await api(`/api/v1/handoffs${query}`);
+async function renderAllHandoffs() {
+  const f = state.handoffFilters;
+  const qs = new URLSearchParams();
+  qs.set('limit', '150');
+  if (f.mode !== 'flat') qs.set('groupByChain', 'true');
+  if (f.status) qs.set('status', f.status);
+  if (f.project) qs.set('projectSlug', f.project);
+  if (f.team) qs.set('teamSlug', f.team);
+  if (f.type) qs.set('type', f.type);
+
+  const res = await api(`/api/v1/handoffs?${qs.toString()}`);
+  const projects = state.info?.projects || [];
+  const teams = state.info?.teams || [];
+
   elMain.innerHTML = `
     <div class="page-header">
-      <h2>全部交接单</h2>
-      <div class="filters-row" style="margin:0">
-        <button class="btn btn-sm ${filterStatus === '' ? 'btn-primary' : ''}" data-hf="">全部</button>
-        <button class="btn btn-sm ${filterStatus === 'open,acked' ? 'btn-primary' : ''}" data-hf="open,acked">未闭环</button>
-        <button class="btn btn-sm ${filterStatus === 'resolved,closed' ? 'btn-primary' : ''}" data-hf="resolved,closed">已闭环</button>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <h2>全部交接单</h2>
+        <span class="pill pill-muted">${f.mode === 'flat' ? `${res.handoffs.length} 条流水` : `${res.handoffs.length} 条事项`}</span>
+      </div>
+      <div class="segmented" role="group" aria-label="视图模式">
+        <button class="btn ${f.mode !== 'flat' ? 'active' : ''}" data-hmode="chain">按事项聚合</button>
+        <button class="btn ${f.mode === 'flat' ? 'active' : ''}" data-hmode="flat">平铺流水</button>
       </div>
     </div>
-    <div class="card">${renderHandoffTable(res.handoffs)}</div>
+
+    <div class="filters-row">
+      <button class="btn btn-sm ${f.status === '' ? 'btn-primary' : ''}" data-hf-status="">全部</button>
+      <button class="btn btn-sm ${f.status === 'open,acked' ? 'btn-primary' : ''}" data-hf-status="open,acked">未闭环</button>
+      <button class="btn btn-sm ${f.status === 'resolved,closed' ? 'btn-primary' : ''}" data-hf-status="resolved,closed">已闭环</button>
+
+      <select id="hf-project" aria-label="按项目筛选">
+        <option value="">全部项目</option>
+        ${projects.map((p) => `<option value="${esc(p.slug)}" ${f.project === p.slug ? 'selected' : ''}>${esc(p.slug)}</option>`).join('')}
+      </select>
+
+      <select id="hf-team" aria-label="按小队筛选">
+        <option value="">全部小队</option>
+        ${teams.map((t) => `<option value="${esc(t.slug)}" ${f.team === t.slug ? 'selected' : ''}>${esc(t.slug)}</option>`).join('')}
+      </select>
+
+      <select id="hf-type" aria-label="按类型筛选">
+        <option value="">全部类型</option>
+        ${HANDOFF_TYPES.map((tp) => `<option value="${esc(tp)}" ${f.type === tp ? 'selected' : ''}>${esc(tp)}</option>`).join('')}
+      </select>
+
+      ${
+        f.status || f.project || f.team || f.type
+          ? '<button class="btn btn-sm btn-ghost" id="hf-reset">重置筛选</button>'
+          : ''
+      }
+    </div>
+
+    <div class="card">${f.mode === 'flat' ? renderHandoffTable(res.handoffs) : renderHandoffChainTable(res.handoffs)}</div>
   `;
-  elMain.querySelectorAll('[data-hf]').forEach((btn) => {
-    btn.addEventListener('click', () => renderAllHandoffs(btn.dataset.hf));
+
+  elMain.querySelectorAll('[data-hmode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      void navigateToView('handoffs', { handoffFilters: { mode: btn.dataset.hmode } });
+    });
+  });
+  elMain.querySelectorAll('[data-hf-status]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      void navigateToView('handoffs', { handoffFilters: { status: btn.dataset.hfStatus } });
+    });
+  });
+  document.getElementById('hf-project')?.addEventListener('change', (e) => {
+    void navigateToView('handoffs', { handoffFilters: { project: e.target.value } });
+  });
+  document.getElementById('hf-team')?.addEventListener('change', (e) => {
+    void navigateToView('handoffs', { handoffFilters: { team: e.target.value } });
+  });
+  document.getElementById('hf-type')?.addEventListener('change', (e) => {
+    void navigateToView('handoffs', { handoffFilters: { type: e.target.value } });
+  });
+  document.getElementById('hf-reset')?.addEventListener('click', () => {
+    void navigateToView('handoffs', {
+      handoffFilters: { status: '', project: '', team: '', type: '' },
+    });
   });
   bindCommonInteractions(elMain);
 }
 
-async function renderTimeline(fromVal, untilVal) {
+// ==================== TIMELINE ====================
+
+async function renderTimeline() {
   const today = new Date();
   const weekAgo = new Date(Date.now() - 7 * 86400 * 1000);
-  const from = fromVal ?? weekAgo.toISOString().slice(0, 10);
-  const until = untilVal ?? today.toISOString().slice(0, 10);
+  const from = state.timelineRange.from || weekAgo.toISOString().slice(0, 10);
+  const until = state.timelineRange.until || today.toISOString().slice(0, 10);
   const data = await api(`/api/v1/timeline?from=${encodeURIComponent(from)}&until=${encodeURIComponent(until)}`);
 
   const mdExport = data.byProject
@@ -591,14 +954,20 @@ async function renderTimeline(fromVal, untilVal) {
   `;
 
   document.getElementById('tl-go')?.addEventListener('click', () => {
-    renderTimeline(document.getElementById('tl-from').value, document.getElementById('tl-until').value);
+    void navigateToView('timeline', {
+      timelineRange: {
+        from: document.getElementById('tl-from').value,
+        until: document.getElementById('tl-until').value,
+      },
+    });
   });
   document.getElementById('tl-copy')?.addEventListener('click', async () => {
-    await navigator.clipboard.writeText(mdExport || '暂无记录');
-    toast('已复制跨项目 Markdown 周报草稿');
+    await copyText(mdExport || '暂无记录', '已复制跨项目 Markdown 周报草稿');
   });
   bindCommonInteractions(elMain);
 }
+
+// ==================== GLOBAL DOCS ====================
 
 async function renderGlobalDocs() {
   const res = await api('/api/v1/docs?scope=global');
@@ -614,6 +983,8 @@ async function renderGlobalDocs() {
   });
   bindCommonInteractions(elMain);
 }
+
+// ==================== LEASES & ASSETS ====================
 
 async function renderLeasesAndAssets() {
   const [leasesRes, assetsRes] = await Promise.all([api('/api/v1/leases'), api('/api/v1/assets')]);
@@ -693,69 +1064,219 @@ async function renderLeasesAndAssets() {
   bindCommonInteractions(elMain);
 }
 
+// ==================== OAUTH 2.1 GOVERNANCE ====================
+
 async function renderOAuthPanel() {
   const data = await api('/api/v1/oauth/clients');
+  const isRw = state.authRole === 'readwrite';
+  const showRevoked = state.oauthFilters.showRevoked;
+
+  const activeSessions = data.sessions.filter((s) => !s.revoked);
+  const inactiveSessions = data.sessions.filter((s) => s.revoked);
+  const visibleSessions = showRevoked ? data.sessions : activeSessions;
+
+  const activeClients = data.clients.filter((c) => c.status === 'active');
+  const revokedClients = data.clients.filter((c) => c.status === 'revoked');
+  const orphanClients = data.clients.filter((c) => c.status === 'orphan');
+
+  const clientStatusBadge = (st) => {
+    if (st === 'active') return '<span class="pill pill-green">活跃中</span>';
+    if (st === 'revoked') return '<span class="pill pill-muted">已撤销</span>';
+    return '<span class="pill pill-yellow">未授权孤儿</span>';
+  };
+
   elMain.innerHTML = `
     <div class="page-header">
       <h2>OAuth 2.1 授权管理</h2>
       <span class="mono muted">双模式：静态 Bearer Token + MCP OAuth 2.1 (PKCE + DCR)</span>
     </div>
+
     <div class="card">
-      <div class="card-header"><h3>已授权会话 (${data.sessions.length})</h3></div>
+      <div class="card-header">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <h3>已授权会话</h3>
+          <span class="pill pill-green">活跃 ${activeSessions.length}</span>
+          ${inactiveSessions.length > 0 ? `<span class="pill pill-muted">已撤销/过期 ${inactiveSessions.length}</span>` : ''}
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          ${
+            inactiveSessions.length > 0
+              ? `<label class="toggle-label"><input type="checkbox" id="oauth-show-revoked" ${showRevoked ? 'checked' : ''} /> 显示已撤销 (${inactiveSessions.length})</label>`
+              : ''
+          }
+          ${
+            isRw && inactiveSessions.length > 0
+              ? `<button class="btn btn-sm btn-danger" id="btn-purge-revoked">清理已撤销 (${inactiveSessions.length})</button>`
+              : ''
+          }
+        </div>
+      </div>
       ${
-        data.sessions.length === 0
-          ? '<div class="muted">暂无 OAuth 授权会话。MCP 客户端只填 URL（不填 Header）发起连接时会自动弹出浏览器批准授权。</div>'
+        visibleSessions.length === 0
+          ? `<div class="muted">${
+              activeSessions.length === 0 && inactiveSessions.length > 0
+                ? '当前无活跃 OAuth 会话（可勾选右上角「显示已撤销」查看或清理历史记录）。'
+                : '暂无 OAuth 授权会话。MCP 客户端只填 URL（不填 Header）发起连接时会自动弹出浏览器批准授权。'
+            }</div>`
           : `<table class="table">
-              <thead><tr><th>客户端</th><th>权限</th><th>状态</th><th>最后使用</th><th>刷新票据有效期</th><th>操作</th></tr></thead>
-              <tbody>${data.sessions
+              <thead><tr><th>客户端 / Client ID</th><th>权限</th><th>状态</th><th>最后使用</th><th>刷新票据有效期</th><th>操作</th></tr></thead>
+              <tbody>${visibleSessions
                 .map(
                   (s) => `<tr>
-                    <td><strong>${esc(s.clientName || s.clientId)}</strong><div class="mono muted" style="font-size:11px">${esc(s.clientId)}</div></td>
+                    <td>
+                      <strong>${esc(s.clientName || s.clientId)}</strong>
+                      <div class="id-chip muted" style="margin-top:2px">
+                        <span title="${esc(s.clientId)}">${esc(shortId(s.clientId, 12, 6))}</span>
+                        <button class="btn btn-xs" data-copy="${esc(s.clientId)}">复制</button>
+                      </div>
+                    </td>
                     <td><span class="pill ${s.scope === 'readonly' ? 'pill-yellow' : 'pill-green'}">${esc(s.scope)}</span></td>
-                    <td>${s.revoked ? '<span class="pill pill-muted">已撤销</span>' : '<span class="pill pill-green">活跃</span>'}</td>
-                    <td class="muted">${fmtTime(s.lastUsedAt)}</td>
-                    <td class="muted">${fmtTime(s.refreshExpiresAt)}</td>
-                    <td>${!s.revoked && state.authRole === 'readwrite' ? `<button class="btn btn-sm" data-revoke-family="${esc(s.familyId)}">撤销授权</button>` : '-'}</td>
+                    <td>${statusPill(s.status || (s.revoked ? 'revoked' : 'active'))}</td>
+                    <td class="muted" style="white-space:nowrap">${fmtTime(s.lastUsedAt)}</td>
+                    <td class="muted" style="white-space:nowrap">${fmtTime(s.refreshExpiresAt)}</td>
+                    <td>
+                      ${
+                        !isRw
+                          ? '-'
+                          : !s.revoked
+                            ? `<button class="btn btn-sm" data-revoke-family="${esc(s.familyId)}">撤销授权</button>`
+                            : `<button class="btn btn-sm btn-danger" data-delete-family="${esc(s.familyId)}">删除</button>`
+                      }
+                    </td>
                   </tr>`,
                 )
                 .join('')}</tbody>
             </table>`
       }
     </div>
-    <div class="card">
-      <div class="card-header"><h3>动态注册客户端 (${data.clients.length})</h3></div>
-      ${
-        data.clients.length === 0
-          ? '<div class="muted">尚无动态注册的客户端。</div>'
-          : `<table class="table">
-              <thead><tr><th>名称</th><th>Client ID</th><th>认证方式</th><th>回调地址</th><th>注册时间</th></tr></thead>
-              <tbody>${data.clients
-                .map(
-                  (c) => `<tr>
-                    <td><strong>${esc(c.clientName)}</strong></td>
-                    <td class="mono">${esc(c.clientId)}</td>
-                    <td class="mono">${esc(c.tokenEndpointAuthMethod)}</td>
-                    <td class="mono" style="font-size:12px">${esc(c.redirectUris.join(', '))}</td>
-                    <td class="muted">${fmtTime(c.createdAt)}</td>
-                  </tr>`,
-                )
-                .join('')}</tbody>
-            </table>`
-      }
-    </div>
+
+    <details class="card collapsible-card" id="oauth-clients-details">
+      <summary>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span>高级：动态注册客户端 (${data.clients.length})</span>
+          <span class="pill pill-green">活跃 ${activeClients.length}</span>
+          ${revokedClients.length > 0 ? `<span class="pill pill-muted">已撤销 ${revokedClients.length}</span>` : ''}
+          ${orphanClients.length > 0 ? `<span class="pill pill-yellow">孤儿 ${orphanClients.length}</span>` : ''}
+        </div>
+        <span class="muted" style="font-size:12px">点击展开 / 折叠</span>
+      </summary>
+      <div>
+        ${
+          isRw && orphanClients.length > 0
+            ? `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+                <span class="muted" style="font-size:12px">未授权孤儿为发起 DCR 注册但从未完成授权换票的残留记录（服务端也会对超 24h 孤儿按需自动 GC）。</span>
+                <button class="btn btn-sm btn-danger" id="btn-purge-orphans">一键清理孤儿客户端 (${orphanClients.length})</button>
+              </div>`
+            : ''
+        }
+        ${
+          data.clients.length === 0
+            ? '<div class="muted">尚无动态注册的客户端。</div>'
+            : `<table class="table">
+                <thead><tr><th>名称 / Client ID</th><th>关联状态</th><th>最后使用</th><th>回调地址</th><th>注册时间</th><th>操作</th></tr></thead>
+                <tbody>${data.clients
+                  .map(
+                    (c) => `<tr>
+                      <td>
+                        <strong>${esc(c.clientName || 'MCP Client')}</strong>
+                        <div class="id-chip muted" style="margin-top:2px">
+                          <span title="${esc(c.clientId)}">${esc(shortId(c.clientId, 12, 6))}</span>
+                          <button class="btn btn-xs" data-copy="${esc(c.clientId)}">复制</button>
+                        </div>
+                      </td>
+                      <td>${clientStatusBadge(c.status)}</td>
+                      <td class="muted" style="white-space:nowrap">${fmtTime(c.lastUsedAt)}</td>
+                      <td class="mono muted" style="font-size:11px;word-break:break-all">${esc(c.redirectUris.join(', '))}</td>
+                      <td class="muted" style="white-space:nowrap">${fmtTime(c.createdAt)}</td>
+                      <td>
+                        ${
+                          !isRw
+                            ? '-'
+                            : c.status === 'active'
+                              ? '<span class="muted" style="font-size:11px" title="请先撤销上方对应的活跃会话">活跃中</span>'
+                              : `<button class="btn btn-sm btn-danger" data-delete-client="${esc(c.clientId)}">删除</button>`
+                        }
+                      </td>
+                    </tr>`,
+                  )
+                  .join('')}</tbody>
+              </table>`
+        }
+      </div>
+    </details>
   `;
+
+  bindCommonInteractions(elMain);
+
+  document.getElementById('oauth-show-revoked')?.addEventListener('change', (e) => {
+    void navigateToView('oauth', { oauthFilters: { showRevoked: Boolean(e.target.checked) }, replace: true });
+  });
 
   elMain.querySelectorAll('[data-revoke-family]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      await api('/api/v1/oauth/revoke-family', {
-        method: 'POST',
-        body: JSON.stringify({ familyId: btn.dataset.revokeFamily }),
-      });
-      toast('已撤销该 OAuth 会话授权');
-      await renderOAuthPanel();
+      try {
+        await api('/api/v1/oauth/revoke-family', {
+          method: 'POST',
+          body: JSON.stringify({ familyId: btn.dataset.revokeFamily }),
+        });
+        toast('已撤销该 OAuth 会话授权');
+        await renderOAuthPanel();
+      } catch (err) {
+        toast(`撤销失败：${err.message}`);
+      }
     });
   });
+
+  elMain.querySelectorAll('[data-delete-family]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        await api(`/api/v1/oauth/sessions/${encodeURIComponent(btn.dataset.deleteFamily)}`, {
+          method: 'DELETE',
+        });
+        toast('已删除该失效会话记录');
+        await renderOAuthPanel();
+      } catch (err) {
+        toast(`删除失败：${err.message}`);
+      }
+    });
+  });
+
+  document.getElementById('btn-purge-revoked')?.addEventListener('click', async () => {
+    try {
+      const r = await api('/api/v1/oauth/purge-revoked', { method: 'POST', body: '{}' });
+      toast(`已清理 ${r.deletedFamilies} 条已撤销/过期会话`);
+      await renderOAuthPanel();
+    } catch (err) {
+      toast(`清理失败：${err.message}`);
+    }
+  });
+
+  elMain.querySelectorAll('[data-delete-client]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        await api(`/api/v1/oauth/clients/${encodeURIComponent(btn.dataset.deleteClient)}`, {
+          method: 'DELETE',
+        });
+        toast('已删除该动态注册客户端');
+        await renderOAuthPanel();
+      } catch (err) {
+        toast(`删除失败：${err.message}`);
+      }
+    });
+  });
+
+  document.getElementById('btn-purge-orphans')?.addEventListener('click', async () => {
+    try {
+      const r = await api('/api/v1/oauth/purge-orphans', { method: 'POST', body: '{}' });
+      toast(`已清理 ${r.deletedClients} 个未授权孤儿客户端`);
+      await renderOAuthPanel();
+    } catch (err) {
+      toast(`清理失败：${err.message}`);
+    }
+  });
 }
+
+// ==================== SEARCH ====================
 
 async function renderSearchResults(q) {
   const res = await api(`/api/v1/search?q=${encodeURIComponent(q)}`);
@@ -787,12 +1308,13 @@ async function renderSearchResults(q) {
   bindCommonInteractions(elMain);
 }
 
+// ==================== COMMON INTERACTIONS ====================
+
 function bindCommonInteractions(root) {
   root.querySelectorAll('[data-copy]').forEach((btn) => {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
-      await navigator.clipboard.writeText(btn.dataset.copy);
-      toast('已复制');
+      await copyText(btn.dataset.copy, '已复制');
     });
   });
 
@@ -812,60 +1334,150 @@ function bindCommonInteractions(root) {
   });
 }
 
+// ==================== HANDOFF VERTICAL TIMELINE MODAL ====================
+
+function renderRoundAssets(assets) {
+  if (!assets || assets.length === 0) return '';
+  return `<div style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px">
+    <strong style="font-size:12px">附件 (${assets.length})</strong>
+    <div style="margin-top:6px;display:flex;flex-direction:column;gap:6px">
+      ${assets
+        .map(
+          (a) => `<div style="display:flex;align-items:center;justify-content:space-between;background:var(--surface);padding:7px 10px;border-radius:8px;border:1px solid var(--border);gap:8px">
+            <div style="font-size:12px"><span class="mono">${esc(a.id)}</span> <strong>${esc(a.filename)}</strong> <span class="muted">(${fmtSize(a.sizeBytes)})</span> ${esc(a.summary || '')}</div>
+            <div style="display:flex;gap:6px;flex-shrink:0">
+              <button class="btn btn-xs" data-preview-asset="${esc(a.id)}">预览</button>
+              <a class="btn btn-xs btn-primary" href="${esc(a.downloadUrl)}" target="_blank" rel="noopener">下载</a>
+            </div>
+          </div>`,
+        )
+        .join('')}
+    </div>
+  </div>`;
+}
+
 async function openHandoffModal(id) {
-  const data = await api(`/api/v1/handoffs/${encodeURIComponent(id)}?includeChain=true&full=true`);
-  const h = data.handoff;
-  const gitHtml = h.gitRef
-    ? `<div class="pill pill-muted" style="margin-bottom:10px">Git: ${esc(h.gitRef.branch || '-')} @ ${esc(h.gitRef.commit || '-')} (${h.gitRef.pushed ? '已 push' : '本地'}) ${esc(h.gitRef.dirtyNote || '')}</div>`
+  const data = await api(`/api/v1/handoffs/${encodeURIComponent(id)}?includeChain=true&includeChainBodies=true&full=true`);
+  const clicked = data.handoff;
+  const entries =
+    data.chain && data.chain.length > 0
+      ? data.chain
+      : [{ ...clicked, body: data.view.content || '', assets: data.assets || [] }];
+
+  const root = entries[0];
+  const latest = entries[entries.length - 1];
+  const latestGit = [...entries].reverse().find((e) => e.gitRef)?.gitRef || null;
+  const allClosed = entries.every((e) => e.status === 'closed');
+
+  const gitHtml = latestGit
+    ? `<div class="pill pill-muted" style="margin-top:8px">Git: ${esc(latestGit.branch || '-')} @ ${esc(latestGit.commit || '-')} (${latestGit.pushed ? '已 push' : '本地'})${latestGit.dirtyNote ? ' · ' + esc(latestGit.dirtyNote) : ''}</div>`
     : '';
-  const chainHtml =
-    data.chain && data.chain.length > 1
-      ? `<div style="margin-bottom:12px;display:flex;gap:6px;flex-wrap:wrap;align-items:center"><span class="muted" style="font-size:12px">审查/交接链：</span>${data.chain
-          .map(
-            (c) =>
-              `<button class="btn btn-sm ${c.id === h.id ? 'btn-primary' : ''}" data-open-handoff="${esc(c.id)}">R${c.round} ${esc(c.id)} (${esc(c.type)})</button>`,
-          )
-          .join('')}</div>`
-      : '';
-  const assetsHtml =
-    data.assets && data.assets.length > 0
-      ? `<div style="margin-top:14px;border-top:1px solid var(--border);padding-top:12px">
-          <strong>附件 (${data.assets.length})</strong>
-          <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px">
-            ${data.assets
-              .map(
-                (a) => `<div style="display:flex;align-items:center;justify-content:space-between;background:var(--bg);padding:8px 12px;border-radius:8px;border:1px solid var(--border)">
-                  <div><span class="mono">${esc(a.id)}</span> <strong>${esc(a.filename)}</strong> <span class="muted">(${fmtSize(a.sizeBytes)})</span> ${esc(a.summary)}</div>
-                  <div style="display:flex;gap:6px">
-                    <button class="btn btn-sm" data-preview-asset="${esc(a.id)}">预览</button>
-                    <a class="btn btn-sm btn-primary" href="${esc(a.downloadUrl)}" target="_blank" rel="noopener">下载</a>
-                  </div>
-                </div>`,
-              )
-              .join('')}
+
+  const timelineHtml = entries
+    .map((entry, idx) => {
+      const isLatest = idx === entries.length - 1;
+      const isClicked = entry.id === clicked.id;
+      const shouldOpen = isLatest || isClicked;
+      const roundGit = entry.gitRef
+        ? `<div class="pill pill-muted" style="margin-bottom:8px">Git: ${esc(entry.gitRef.branch || '-')} @ ${esc(entry.gitRef.commit || '-')} (${entry.gitRef.pushed ? '已 push' : '本地'})</div>`
+        : '';
+      return `<details class="timeline-entry ${isClicked && entries.length > 1 ? 'focused' : ''}" ${shouldOpen ? 'open' : ''}>
+        <summary>
+          <div class="timeline-summary-top">
+            <div class="timeline-summary-left">
+              <span class="pill pill-muted">R${entry.round}</span>
+              <strong class="mono">${esc(entry.id)}</strong>
+              <span class="pill pill-blue">${esc(entry.type)}</span>
+              ${statusPill(entry.status)}
+              ${entry.verdict ? statusPill(entry.verdict) : ''}
+              ${formatFlowInline(entry)}
+              ${entry.assets?.length ? `<span class="pill pill-purple">📎${entry.assets.length}</span>` : ''}
+            </div>
+            <span class="muted" style="font-size:12px;white-space:nowrap">${fmtTime(entry.createdAt)}</span>
           </div>
-        </div>`
-      : '';
+          <div class="timeline-summary-preview">${esc(entry.summary)}</div>
+        </summary>
+        <div class="timeline-body">
+          ${roundGit}
+          ${renderMarkdownLite(entry.body || '')}
+          ${entry.resolutionNote ? `<div class="timeline-note"><strong>收口备注：</strong>${esc(entry.resolutionNote)}</div>` : ''}
+          ${renderRoundAssets(entry.assets)}
+        </div>
+      </details>`;
+    })
+    .join('');
 
   openModal(
-    `${h.id} · ${h.title}`,
+    `${root.id} · ${root.title}`,
     `
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
-        <span class="pill pill-blue">${esc(h.type)}</span>
-        ${statusPill(h.status)}
-        ${h.verdict ? statusPill(h.verdict) : ''}
-        <span class="mono muted">${esc(h.uri)}</span>
-        <span class="mono muted">${esc(h.fromTeamSlug || 'guest')}/${esc(h.fromRoleKey)} → ${esc(h.toTeamSlug)}/${esc(h.toRoleKey)}</span>
+      <div class="chain-header-box">
+        <div class="chain-header-top">
+          <div class="chain-header-meta">
+            <span class="pill pill-muted">链 ${esc(root.chainId || root.id)}</span>
+            <span class="pill ${entries.length >= 6 ? 'pill-yellow' : 'pill-muted'}">共 ${entries.length} 轮</span>
+            ${statusPill(latest.status)}
+            ${latest.verdict ? statusPill(latest.verdict) : ''}
+            <span class="mono muted">${esc(latest.uri)}</span>
+            <button class="btn btn-xs" data-copy="${esc(latest.uri)}">复制 URI</button>
+          </div>
+          <div class="chain-header-actions">
+            ${
+              entries.length > 1
+                ? '<button class="btn btn-sm" id="btn-toggle-all-rounds">全部展开</button>'
+                : ''
+            }
+            ${
+              state.authRole === 'readwrite' && !allClosed
+                ? `<button class="btn btn-sm btn-primary" id="btn-close-chain" data-head-id="${esc(latest.id)}">整链结案 (closed)</button>`
+                : ''
+            }
+          </div>
+        </div>
+        ${gitHtml}
       </div>
-      ${gitHtml}
-      ${chainHtml}
-      <div class="card" style="background:var(--bg)">${renderMarkdownLite(data.view.content || '')}</div>
-      ${h.resolutionNote ? `<div class="muted" style="margin-top:8px"><strong>收口备注：</strong>${esc(h.resolutionNote)}</div>` : ''}
-      ${assetsHtml}
+
+      <div class="timeline-list" id="handoff-timeline">${timelineHtml}</div>
     `,
   );
+
   bindCommonInteractions(elModalBody);
+
+  const btnToggleAll = document.getElementById('btn-toggle-all-rounds');
+  if (btnToggleAll) {
+    let expandedAll = false;
+    btnToggleAll.addEventListener('click', () => {
+      expandedAll = !expandedAll;
+      elModalBody.querySelectorAll('.timeline-entry').forEach((det, idx, list) => {
+        det.open = expandedAll || idx === list.length - 1;
+      });
+      btnToggleAll.textContent = expandedAll ? '仅看最新轮' : '全部展开';
+    });
+  }
+
+  document.getElementById('btn-close-chain')?.addEventListener('click', async (e) => {
+    const headId = e.currentTarget.dataset.headId;
+    const note = window.prompt('整链结案备注（可直接确定）：', '人工确认整链结案');
+    if (note === null) return;
+    try {
+      await api(`/api/v1/handoffs/${encodeURIComponent(headId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          status: 'closed',
+          cascadeChain: true,
+          resolutionNote: note.trim() || '人工确认整链结案',
+          actor: { roleKey: 'admin', adminOverride: true },
+        }),
+      });
+      toast(`已将整条链 (${root.id}) 结案`);
+      await openHandoffModal(headId);
+      await loadCurrentView();
+    } catch (err) {
+      toast(`结案失败：${err.message}`);
+    }
+  });
 }
+
+// ==================== DOC & ASSET MODALS ====================
 
 async function openDocModal(uri) {
   const data = await api(`/api/v1/docs/read?uri=${encodeURIComponent(uri)}&full=true&inheritGlobal=false`);

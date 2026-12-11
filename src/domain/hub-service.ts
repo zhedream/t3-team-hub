@@ -23,8 +23,10 @@ import {
   type DocVersionRecord,
   type FileClaimRecord,
   type GitRef,
+  type HandoffChainMeta,
   type HandoffRecord,
   type HandoffStatus,
+  type HandoffSummary,
   type HandoffType,
   type HandoffVerdict,
   type MemberBindingRecord,
@@ -36,6 +38,8 @@ import {
   type TeamMode,
   type TeamRecord,
   type TeamRoleRecord,
+  type ZombieCleanupItem,
+  type ZombieCleanupReport,
 } from '../types.js';
 import {
   assertCanAcquireBranchWriteLease,
@@ -120,10 +124,20 @@ export class HubService {
     const docCount = (this.db.prepare('SELECT COUNT(*) AS c FROM docs').get() as { c: number }).c;
     const openHandoffCount = (
       this.db
-        .prepare("SELECT COUNT(*) AS c FROM handoffs WHERE status IN ('open', 'acked')")
+        .prepare(
+          `WITH latest AS (
+             SELECT status,
+                    ROW_NUMBER() OVER (PARTITION BY chain_id ORDER BY created_at DESC, round DESC, LENGTH(id) DESC, id DESC) AS rn
+             FROM handoffs
+           )
+           SELECT COUNT(*) AS c FROM latest WHERE rn = 1 AND status IN ('open', 'acked')`,
+        )
         .get() as { c: number }
     ).c;
     const totalHandoffCount = (this.db.prepare('SELECT COUNT(*) AS c FROM handoffs').get() as { c: number }).c;
+    const totalChainCount = (
+      this.db.prepare('SELECT COUNT(DISTINCT chain_id) AS c FROM handoffs').get() as { c: number }
+    ).c;
     const assetCount = (this.db.prepare('SELECT COUNT(*) AS c FROM assets').get() as { c: number }).c;
     const leaseCount = (this.db.prepare('SELECT COUNT(*) AS c FROM branch_leases').get() as { c: number }).c;
 
@@ -136,6 +150,7 @@ export class HubService {
         docs: docCount,
         openHandoffs: openHandoffCount,
         totalHandoffs: totalHandoffCount,
+        totalChains: totalChainCount,
         assets: assetCount,
         branchLeases: leaseCount,
       },
@@ -384,7 +399,7 @@ export class HubService {
     const projectDocs = team.projectSlugs.flatMap((p) => this.listDocs({ scope: 'project', scopeKey: p }));
     const globalDocs = this.listDocs({ scope: 'global' });
 
-    const openHandoffs = this.listHandoffs({ teamSlug, status: ['open', 'acked'], limit: 30 });
+    const openHandoffs = this.listHandoffs({ teamSlug, status: ['open', 'acked'], groupByChain: true, limit: 30 });
     const board = this.getBoard(teamSlug);
     const leases = this.listBranchLeases().filter(
       (l) => l.teamSlug === teamSlug || team.projectSlugs.includes(l.projectSlug),
@@ -699,7 +714,12 @@ export class HubService {
     const openHandoffsInherited = (
       this.db
         .prepare(
-          "SELECT COUNT(*) AS c FROM handoffs WHERE to_team_slug = ? AND to_role_key = ? AND status IN ('open', 'acked')",
+          `WITH latest AS (
+             SELECT to_team_slug, to_role_key, status,
+                    ROW_NUMBER() OVER (PARTITION BY chain_id ORDER BY created_at DESC, round DESC, LENGTH(id) DESC, id DESC) AS rn
+             FROM handoffs
+           )
+           SELECT COUNT(*) AS c FROM latest WHERE rn = 1 AND to_team_slug = ? AND to_role_key = ? AND status IN ('open', 'acked')`,
         )
         .get(teamSlug, roleKey) as { c: number }
     ).c;
@@ -851,7 +871,15 @@ export class HubService {
 
           const hRes = this.db
             .prepare(
-              "UPDATE handoffs SET to_role_key = ?, updated_at = ? WHERE to_team_slug = ? AND to_role_key = ? AND status IN ('open', 'acked')",
+              `UPDATE handoffs SET to_role_key = ?, updated_at = ?
+               WHERE id IN (
+                 WITH latest AS (
+                   SELECT id, to_team_slug, to_role_key, status,
+                          ROW_NUMBER() OVER (PARTITION BY chain_id ORDER BY created_at DESC, round DESC, LENGTH(id) DESC, id DESC) AS rn
+                   FROM handoffs
+                 )
+                 SELECT id FROM latest WHERE rn = 1 AND to_team_slug = ? AND to_role_key = ? AND status IN ('open', 'acked')
+               )`,
             )
             .run(mergedTarget, ts, teamSlug, src);
           migratedHandoffs += Number(hRes.changes);
@@ -1419,7 +1447,7 @@ export class HubService {
     refs?: string[];
     assetIds?: string[];
     actor?: Actor;
-  }): { handoff: HandoffRecord; notification: NotificationEnvelope } {
+  }): { handoff: HandoffRecord; notification: NotificationEnvelope; autoResolvedIds: string[] } {
     const toTeamSlug = normalizeSlug(input.toTeamSlug, true);
     const toTeam = this.getTeam(toTeamSlug);
     if (!toTeam) {
@@ -1474,6 +1502,7 @@ export class HubService {
     const assetIds = (input.assetIds ?? []).map((a) => a.replace(/^hub:\/\/asset\//i, '').toUpperCase());
 
     let handoffId = '';
+    const autoResolvedIds: string[] = [];
     this.withTransaction(() => {
       const seq = nextSequence(this.db, 'handoff_seq');
       handoffId = formatShortId('H', seq);
@@ -1519,6 +1548,37 @@ export class HubService {
           ts,
           ts,
         );
+
+      // Chain state machine: continuing a chain automatically advances strict ancestors (parent -> root)
+      // that are still open/acked to resolved, without touching parallel active sibling branches.
+      if (parentId) {
+        const chainRows = this.db
+          .prepare('SELECT id, parent_id, status, resolution_note FROM handoffs WHERE chain_id = ?')
+          .all(chainId) as Array<{
+          id: string;
+          parent_id: string | null;
+          status: HandoffStatus;
+          resolution_note: string;
+        }>;
+        const byId = new Map(chainRows.map((r) => [r.id, r]));
+        const advanceNote = `已由 ${handoffId} 续接`;
+        const updStmt = this.db.prepare(
+          `UPDATE handoffs SET status = 'resolved', resolution_note = ?, updated_at = ? WHERE id = ?`,
+        );
+        const visited = new Set<string>([handoffId]);
+        let cursor: string | null = parentId;
+        while (cursor && !visited.has(cursor)) {
+          visited.add(cursor);
+          const node = byId.get(cursor);
+          if (!node) break;
+          if (node.status === 'open' || node.status === 'acked') {
+            const nextNote = appendResolutionNote(node.resolution_note || '', advanceNote);
+            updStmt.run(nextNote, ts, node.id);
+            autoResolvedIds.push(node.id);
+          }
+          cursor = node.parent_id;
+        }
+      }
 
       for (const aId of assetIds) {
         this.db
@@ -1568,7 +1628,7 @@ export class HubService {
       warning: warningParts.length > 0 ? warningParts.join('；') : undefined,
     };
 
-    return { handoff, notification };
+    return { handoff, notification, autoResolvedIds };
   }
 
   private getRawHandoff(id: string): HandoffRecord | null {
@@ -1613,6 +1673,36 @@ export class HubService {
     };
   }
 
+  private mapHandoffSummary(r: Record<string, unknown>): HandoffSummary {
+    return {
+      id: String(r.id),
+      uri: String(r.uri),
+      chainId: String(r.chain_id),
+      parentId: (r.parent_id as string | null) ?? null,
+      round: Number(r.round),
+      type: r.type as HandoffType,
+      status: r.status as HandoffStatus,
+      verdict: (r.verdict as HandoffVerdict | null) ?? null,
+      fromTeamSlug: (r.from_team_slug as string | null) ?? null,
+      fromRoleKey: String(r.from_role_key),
+      fromThreadId: String(r.from_thread_id ?? ''),
+      sponsoredBy: (r.sponsored_by as string | null) ?? null,
+      toTeamSlug: String(r.to_team_slug),
+      toRoleKey: String(r.to_role_key),
+      toThreadId: String(r.to_thread_id ?? ''),
+      projectSlugs: JSON.parse(String(r.project_slugs_json || '[]')) as string[],
+      title: String(r.title),
+      summary: String(r.summary),
+      sizeBytes: Number(r.size_bytes),
+      lineCount: Number(r.line_count),
+      gitRef: r.git_ref_json ? (JSON.parse(String(r.git_ref_json)) as GitRef) : null,
+      assetIds: JSON.parse(String(r.asset_ids_json || '[]')) as string[],
+      resolutionNote: String(r.resolution_note ?? ''),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
   listHandoffs(filter: {
     teamSlug?: string;
     projectSlug?: string;
@@ -1623,8 +1713,95 @@ export class HubService {
     status?: HandoffStatus | HandoffStatus[];
     since?: string;
     until?: string;
+    groupByChain?: boolean;
     limit?: number;
-  } = {}) {
+  } = {}): HandoffSummary[] {
+    const limit = Math.min(Math.max(filter.limit ?? 50, 1), 200);
+    const statusList = filter.status
+      ? Array.isArray(filter.status)
+        ? filter.status
+        : [filter.status]
+      : undefined;
+
+    if (filter.groupByChain) {
+      const chainClause = filter.chainId ? 'WHERE chain_id = ?' : '';
+      const chainArgs = filter.chainId ? [filter.chainId.toUpperCase()] : [];
+      const rows = this.db
+        .prepare(
+          `SELECT id, uri, chain_id, parent_id, round, type, status, verdict,
+                  from_team_slug, from_role_key, from_thread_id, sponsored_by,
+                  to_team_slug, to_role_key, to_thread_id, project_slugs_json,
+                  title, summary, size_bytes, line_count, git_ref_json, asset_ids_json,
+                  resolution_note, created_at, updated_at
+           FROM handoffs ${chainClause}
+           ORDER BY created_at ASC, round ASC, LENGTH(id) ASC, id ASC`,
+        )
+        .all(...chainArgs) as Array<Record<string, unknown>>;
+
+      const groups = new Map<string, HandoffSummary[]>();
+      for (const r of rows) {
+        const item = this.mapHandoffSummary(r);
+        const list = groups.get(item.chainId);
+        if (list) list.push(item);
+        else groups.set(item.chainId, [item]);
+      }
+
+      const aggregated: HandoffSummary[] = [];
+      for (const items of groups.values()) {
+        // items are already sorted ascending by (createdAt, round, id.length, id)
+        const head = items[items.length - 1]!;
+        const root = items
+          .slice()
+          .sort((a, b) => a.round - b.round || compareHandoffProgress(a, b))[0]!;
+
+        if (statusList && !statusList.includes(head.status)) continue;
+        if (filter.teamSlug && !items.some((h) => h.toTeamSlug === filter.teamSlug || h.fromTeamSlug === filter.teamSlug)) {
+          continue;
+        }
+        if (filter.projectSlug && !items.some((h) => h.projectSlugs.includes(filter.projectSlug!))) {
+          continue;
+        }
+        if (filter.type && !items.some((h) => h.type === filter.type)) continue;
+        if (filter.fromRoleKey && head.fromRoleKey !== filter.fromRoleKey) continue;
+        if (filter.toRoleKey && head.toRoleKey !== filter.toRoleKey) continue;
+        if (filter.since && head.createdAt < filter.since) continue;
+        if (filter.until && head.createdAt > filter.until) continue;
+
+        const maxRound = items.reduce((m, h) => Math.max(m, h.round), 1);
+        const openCount = items.filter((h) => h.status === 'open' || h.status === 'acked').length;
+        const assetSet = new Set<string>();
+        const projectSet = new Set<string>();
+        let isCrossTeam = false;
+        for (const h of items) {
+          for (const a of h.assetIds) assetSet.add(a);
+          for (const p of h.projectSlugs) projectSet.add(p);
+          if (h.fromTeamSlug && h.fromTeamSlug !== h.toTeamSlug) isCrossTeam = true;
+        }
+
+        const chainMeta: HandoffChainMeta = {
+          rootId: root.id,
+          rootTitle: root.title,
+          rootType: root.type,
+          rootCreatedAt: root.createdAt,
+          latestId: head.id,
+          roundCount: items.length,
+          maxRound,
+          openCount,
+          totalAssets: assetSet.size,
+          isCrossTeam,
+        };
+
+        aggregated.push({
+          ...head,
+          projectSlugs: Array.from(projectSet),
+          chainMeta,
+        });
+      }
+
+      aggregated.sort((a, b) => compareHandoffProgress(b, a));
+      return aggregated.slice(0, limit);
+    }
+
     const clauses: string[] = [];
     const args: Array<string | number> = [];
 
@@ -1648,10 +1825,9 @@ export class HubService {
       clauses.push('type = ?');
       args.push(filter.type);
     }
-    if (filter.status) {
-      const list = Array.isArray(filter.status) ? filter.status : [filter.status];
-      clauses.push(`status IN (${list.map(() => '?').join(', ')})`);
-      args.push(...list);
+    if (statusList && statusList.length > 0) {
+      clauses.push(`status IN (${statusList.map(() => '?').join(', ')})`);
+      args.push(...statusList);
     }
     if (filter.since) {
       clauses.push('created_at >= ?');
@@ -1663,7 +1839,6 @@ export class HubService {
     }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const limit = Math.min(Math.max(filter.limit ?? 50, 1), 200);
     const rows = this.db
       .prepare(
         `SELECT id, uri, chain_id, parent_id, round, type, status, verdict,
@@ -1671,60 +1846,58 @@ export class HubService {
                 to_team_slug, to_role_key, to_thread_id, project_slugs_json,
                 title, summary, size_bytes, line_count, git_ref_json, asset_ids_json,
                 resolution_note, created_at, updated_at
-         FROM handoffs ${where} ORDER BY created_at DESC LIMIT ?`,
+         FROM handoffs ${where} ORDER BY created_at DESC, round DESC, LENGTH(id) DESC, id DESC LIMIT ?`,
       )
-      .all(...args, limit) as Array<Record<string, unknown>>;
+      .all(...args, filter.projectSlug ? 500 : limit) as Array<Record<string, unknown>>;
 
     return rows
-      .map((r) => ({
-        id: String(r.id),
-        uri: String(r.uri),
-        chainId: String(r.chain_id),
-        parentId: (r.parent_id as string | null) ?? null,
-        round: Number(r.round),
-        type: r.type as HandoffType,
-        status: r.status as HandoffStatus,
-        verdict: (r.verdict as HandoffVerdict | null) ?? null,
-        fromTeamSlug: (r.from_team_slug as string | null) ?? null,
-        fromRoleKey: String(r.from_role_key),
-        fromThreadId: String(r.from_thread_id ?? ''),
-        sponsoredBy: (r.sponsored_by as string | null) ?? null,
-        toTeamSlug: String(r.to_team_slug),
-        toRoleKey: String(r.to_role_key),
-        toThreadId: String(r.to_thread_id ?? ''),
-        projectSlugs: JSON.parse(String(r.project_slugs_json || '[]')) as string[],
-        title: String(r.title),
-        summary: String(r.summary),
-        sizeBytes: Number(r.size_bytes),
-        lineCount: Number(r.line_count),
-        gitRef: r.git_ref_json ? (JSON.parse(String(r.git_ref_json)) as GitRef) : null,
-        assetIds: JSON.parse(String(r.asset_ids_json || '[]')) as string[],
-        resolutionNote: String(r.resolution_note ?? ''),
-        createdAt: String(r.created_at),
-        updatedAt: String(r.updated_at),
-      }))
-      .filter((h) => !filter.projectSlug || h.projectSlugs.includes(filter.projectSlug));
+      .map((r) => this.mapHandoffSummary(r))
+      .filter((h) => !filter.projectSlug || h.projectSlugs.includes(filter.projectSlug))
+      .slice(0, limit);
+  }
+
+  private getAssetsForHandoff(h: { id: string; assetIds: string[] }): AssetRecord[] {
+    const assets = this.listAssets({ handoffId: h.id });
+    const extraAssets = h.assetIds
+      .filter((id) => !assets.some((a) => a.id === id))
+      .map((id) => this.getAsset(id))
+      .filter((a): a is AssetRecord => a !== null);
+    return [...assets, ...extraAssets];
   }
 
   getHandoff(
     idOrUri: string,
-    opts: ProgressiveReadOptions & { includeChain?: boolean } = {},
+    opts: ProgressiveReadOptions & { includeChain?: boolean; includeChainBodies?: boolean } = {},
   ) {
     const h = this.getRawHandoff(idOrUri);
     if (!h) {
       throw new HubError(404, 'HANDOFF_NOT_FOUND', `Handoff not found: ${idOrUri}`);
     }
     const view = readMarkdownProgressive(h.body, opts);
-    const assets = this.listAssets({ handoffId: h.id });
-    const extraAssets = h.assetIds
-      .filter((id) => !assets.some((a) => a.id === id))
-      .map((id) => this.getAsset(id))
-      .filter((a): a is AssetRecord => a !== null);
+    const allAssets = this.getAssetsForHandoff(h);
 
-    const allAssets = [...assets, ...extraAssets];
-    const chain = opts.includeChain
-      ? this.listHandoffs({ chainId: h.chainId, limit: 50 }).sort((a, b) => a.round - b.round)
-      : undefined;
+    let chain: Array<HandoffSummary & { body?: string; refs?: string[]; assets?: AssetRecord[] }> | undefined;
+    if (opts.includeChain) {
+      if (opts.includeChainBodies) {
+        const rawRows = this.db
+          .prepare(
+            `SELECT * FROM handoffs WHERE chain_id = ?
+             ORDER BY created_at ASC, round ASC, LENGTH(id) ASC, id ASC LIMIT 100`,
+          )
+          .all(h.chainId) as Array<Record<string, unknown>>;
+        chain = rawRows.map((r) => {
+          const rec = this.mapHandoff(r);
+          return {
+            ...rec,
+            assets: this.getAssetsForHandoff(rec),
+          };
+        });
+      } else {
+        chain = this.listHandoffs({ chainId: h.chainId, limit: 100 }).sort((a, b) =>
+          compareHandoffProgress(a, b),
+        );
+      }
+    }
 
     const { body: _omit, ...meta } = h;
     return {
@@ -1743,36 +1916,48 @@ export class HubService {
     return h;
   }
 
+  private canActorUpdateHandoffRow(
+    actor: Actor | undefined,
+    row: { fromRoleKey: string; toRoleKey: string },
+  ): boolean {
+    if (!actor || actor.adminOverride || !actor.roleKey) return true;
+    const roleLower = actor.roleKey.toLowerCase();
+    if (['lead', 'manager', 'admin', 'system'].includes(roleLower)) return true;
+    const seatType = this.getRoleSeatType(actor.teamSlug, actor.roleKey);
+    const isRestricted =
+      seatType === 'ephemeral' ||
+      isGuestRole(actor.roleKey) ||
+      ['assistant', 'reviewer'].includes(roleLower);
+    if (!isRestricted) return true;
+    return actor.roleKey === row.fromRoleKey || actor.roleKey === row.toRoleKey;
+  }
+
   updateHandoff(input: {
     id: string;
     status?: HandoffStatus;
     verdict?: HandoffVerdict;
     resolutionNote?: string;
     appendAssetIds?: string[];
+    cascadeChain?: boolean;
     actor?: Actor;
-  }): HandoffRecord {
+  }): HandoffRecord & { cascadedIds: string[]; skippedIds: string[] } {
     const existing = this.getRawHandoff(input.id);
     if (!existing) {
       throw new HubError(404, 'HANDOFF_NOT_FOUND', `Handoff not found: ${input.id}`);
     }
 
     // Write boundary: restricted roles can only update handoffs where they are sender or recipient
-    if (input.actor && !input.actor.adminOverride && input.actor.roleKey) {
-      const seatType = this.getRoleSeatType(input.actor.teamSlug, input.actor.roleKey);
-      const isParticipant =
-        input.actor.roleKey === existing.fromRoleKey ||
-        input.actor.roleKey === existing.toRoleKey ||
-        ['lead', 'manager', 'admin', 'system'].includes(input.actor.roleKey.toLowerCase());
-      if (!isParticipant && (seatType === 'ephemeral' || isGuestRole(input.actor.roleKey) || ['assistant', 'reviewer'].includes(input.actor.roleKey.toLowerCase()))) {
-        throw new HubError(
-          403,
-          'ROLE_WRITE_FORBIDDEN',
-          `角色 ${input.actor.roleKey} 不是交接单 ${existing.id} 的参与方，无权修改其状态。`,
-        );
-      }
+    if (!this.canActorUpdateHandoffRow(input.actor, existing)) {
+      throw new HubError(
+        403,
+        'ROLE_WRITE_FORBIDDEN',
+        `角色 ${input.actor?.roleKey} 不是交接单 ${existing.id} 的参与方，无权修改其状态。`,
+      );
     }
 
     const ts = nowIso();
+    const nextStatus = input.status ?? existing.status;
+    const cascade = input.cascadeChain !== false;
     const assetIds = Array.from(
       new Set([
         ...existing.assetIds,
@@ -1780,28 +1965,183 @@ export class HubService {
       ]),
     );
 
-    this.db
-      .prepare(
-        `UPDATE handoffs
-         SET status = ?, verdict = ?, resolution_note = ?, asset_ids_json = ?, updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(
-        input.status ?? existing.status,
-        input.verdict ?? existing.verdict,
-        input.resolutionNote ?? existing.resolutionNote,
-        JSON.stringify(assetIds),
-        ts,
-        existing.id,
-      );
-
-    for (const aId of assetIds) {
+    const cascadedIds: string[] = [];
+    const skippedIds: string[] = [];
+    this.withTransaction(() => {
       this.db
-        .prepare('UPDATE assets SET handoff_id = COALESCE(handoff_id, ?) WHERE id = ?')
-        .run(existing.id, aId);
+        .prepare(
+          `UPDATE handoffs
+           SET status = ?, verdict = ?, resolution_note = ?, asset_ids_json = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextStatus,
+          input.verdict ?? existing.verdict,
+          input.resolutionNote ?? existing.resolutionNote,
+          JSON.stringify(assetIds),
+          ts,
+          existing.id,
+        );
+
+      for (const aId of assetIds) {
+        this.db
+          .prepare('UPDATE assets SET handoff_id = COALESCE(handoff_id, ?) WHERE id = ?')
+          .run(existing.id, aId);
+      }
+
+      if (cascade && (input.status === 'resolved' || input.status === 'closed')) {
+        const chainRows = this.db
+          .prepare(
+            `SELECT id, parent_id, round, status, from_role_key, to_role_key, resolution_note
+             FROM handoffs WHERE chain_id = ?`,
+          )
+          .all(existing.chainId) as Array<{
+          id: string;
+          parent_id: string | null;
+          round: number;
+          status: HandoffStatus;
+          from_role_key: string;
+          to_role_key: string;
+          resolution_note: string;
+        }>;
+
+        let candidates: typeof chainRows = [];
+        if (input.status === 'resolved') {
+          // Only cascade along strict ancestor chain (never same-round sibling branches!)
+          const byId = new Map(chainRows.map((r) => [r.id, r]));
+          const visited = new Set<string>([existing.id]);
+          let cursor: string | null = existing.parentId;
+          while (cursor && !visited.has(cursor)) {
+            visited.add(cursor);
+            const anc = byId.get(cursor);
+            if (!anc) break;
+            if (anc.status === 'open' || anc.status === 'acked') {
+              candidates.push(anc);
+            }
+            cursor = anc.parent_id;
+          }
+          // Fallback for legacy imported chains without parent_id links: strictly lower rounds only
+          if (!existing.parentId && existing.round > 1) {
+            candidates = chainRows.filter(
+              (r) =>
+                r.id !== existing.id &&
+                r.round < existing.round &&
+                (r.status === 'open' || r.status === 'acked'),
+            );
+          }
+        } else {
+          // status === 'closed': cascade to all other non-closed rows in chain (respecting write boundaries!)
+          candidates = chainRows.filter((r) => r.id !== existing.id && r.status !== 'closed');
+        }
+
+        const targetStatus = input.status;
+        const note = targetStatus === 'closed' ? `随 ${existing.id} 整链结案` : `随 ${existing.id} 自动收口`;
+        const stmt = this.db.prepare(
+          `UPDATE handoffs SET status = ?, resolution_note = ?, updated_at = ? WHERE id = ?`,
+        );
+        for (const r of candidates) {
+          if (!this.canActorUpdateHandoffRow(input.actor, { fromRoleKey: r.from_role_key, toRoleKey: r.to_role_key })) {
+            skippedIds.push(r.id);
+            continue;
+          }
+          stmt.run(targetStatus, appendResolutionNote(r.resolution_note || '', note), ts, r.id);
+          cascadedIds.push(r.id);
+        }
+      }
+    });
+
+    return { ...this.getRawHandoff(existing.id)!, cascadedIds, skippedIds };
+  }
+
+  cleanupZombieHandoffs(opts: { dryRun?: boolean } = {}): ZombieCleanupReport {
+    const dryRun = Boolean(opts.dryRun);
+    const rows = this.db
+      .prepare(
+        `SELECT id, chain_id, parent_id, round, status, resolution_note, created_at
+         FROM handoffs
+         ORDER BY created_at ASC, round ASC, LENGTH(id) ASC, id ASC`,
+      )
+      .all() as Array<{
+      id: string;
+      chain_id: string;
+      parent_id: string | null;
+      round: number;
+      status: HandoffStatus;
+      resolution_note: string;
+      created_at: string;
+    }>;
+
+    const byChain = new Map<string, typeof rows>();
+    for (const r of rows) {
+      const list = byChain.get(r.chain_id);
+      if (list) list.push(r);
+      else byChain.set(r.chain_id, [r]);
     }
 
-    return this.getRawHandoff(existing.id)!;
+    const items: ZombieCleanupItem[] = [];
+    const updates: Array<{ id: string; toStatus: 'resolved' | 'closed'; nextNote: string }> = [];
+
+    for (const [chainId, chainRows] of byChain.entries()) {
+      if (chainRows.length <= 1) continue;
+      const head = chainRows[chainRows.length - 1]!;
+      const supersededParentIds = new Set<string>();
+      for (const r of chainRows) {
+        if (r.parent_id) supersededParentIds.add(r.parent_id);
+      }
+      const hasParentGraph = supersededParentIds.size > 0;
+      const targetStatus: 'resolved' | 'closed' = head.status === 'closed' ? 'closed' : 'resolved';
+
+      for (const r of chainRows) {
+        if (r.id === head.id) continue;
+        if (r.status !== 'open' && r.status !== 'acked') continue;
+
+        // Only treat a row as a zombie if it has actually been superseded by a child round
+        // (or, for legacy parentless imported chains, has a strictly lower round than head).
+        // Parallel active sibling leaf branches (no child!) are NEVER wrongly closed.
+        const isSuperseded = hasParentGraph ? supersededParentIds.has(r.id) : r.round < head.round;
+        if (!isSuperseded) continue;
+
+        const reason =
+          targetStatus === 'closed'
+            ? `历史僵尸链清理（随 ${head.id} 整链结案）`
+            : `历史僵尸链清理（已由后续轮次续接）`;
+
+        items.push({
+          id: r.id,
+          chainId,
+          round: r.round,
+          fromStatus: r.status,
+          toStatus: targetStatus,
+          headId: head.id,
+          headStatus: head.status,
+          reason,
+        });
+        updates.push({
+          id: r.id,
+          toStatus: targetStatus,
+          nextNote: appendResolutionNote(r.resolution_note || '', reason),
+        });
+      }
+    }
+
+    if (!dryRun && updates.length > 0) {
+      const ts = nowIso();
+      this.withTransaction(() => {
+        const stmt = this.db.prepare(
+          'UPDATE handoffs SET status = ?, resolution_note = ?, updated_at = ? WHERE id = ?',
+        );
+        for (const u of updates) {
+          stmt.run(u.toStatus, u.nextNote, ts, u.id);
+        }
+      });
+    }
+
+    return {
+      dryRun,
+      scannedChains: byChain.size,
+      affectedCount: items.length,
+      items,
+    };
   }
 
   // ==================== BOARD & FILE CLAIMS ====================
@@ -2628,6 +2968,23 @@ export class HubService {
       byProject: Object.values(byProject),
     };
   }
+}
+
+function appendResolutionNote(existing: string, addition: string): string {
+  const trimmed = existing.trim();
+  if (!trimmed) return addition;
+  if (trimmed.includes(addition)) return trimmed;
+  return `${trimmed}\n${addition}`;
+}
+
+function compareHandoffProgress(
+  a: { createdAt: string; round: number; id: string },
+  b: { createdAt: string; round: number; id: string },
+): number {
+  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+  if (a.round !== b.round) return a.round - b.round;
+  if (a.id.length !== b.id.length) return a.id.length - b.id.length;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
 function extractSnippet(text: string, query: string): string {

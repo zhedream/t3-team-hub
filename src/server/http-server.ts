@@ -115,6 +115,14 @@ function decodeHeaderValue(val: string | string[] | undefined): string | undefin
   }
 }
 
+function safeDecodeRouteParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HubError(400, 'INVALID_URL_ENCODING', `Invalid URL encoding in path segment: ${raw}`);
+  }
+}
+
 async function readFormOrJsonBody(
   req: http.IncomingMessage,
   maxBytes = 256 * 1024,
@@ -612,6 +620,24 @@ async function handleApiRequest(ctx: {
     sendJson(res, 200, oauth.revokeFamily(familyId));
     return;
   }
+  if (route === '/oauth/purge-revoked' && method === 'POST') {
+    sendJson(res, 200, oauth.purgeRevokedSessions());
+    return;
+  }
+  if (route === '/oauth/purge-orphans' && method === 'POST') {
+    sendJson(res, 200, oauth.purgeOrphanClients({ minAgeMs: 0 }));
+    return;
+  }
+  const oauthSessionDelMatch = /^\/oauth\/sessions\/([^/]+)$/.exec(route);
+  if (oauthSessionDelMatch && oauthSessionDelMatch[1] && method === 'DELETE') {
+    sendJson(res, 200, oauth.deleteRevokedFamily(safeDecodeRouteParam(oauthSessionDelMatch[1])));
+    return;
+  }
+  const oauthClientDelMatch = /^\/oauth\/clients\/([^/]+)$/.exec(route);
+  if (oauthClientDelMatch && oauthClientDelMatch[1] && method === 'DELETE') {
+    sendJson(res, 200, oauth.deleteClient(safeDecodeRouteParam(oauthClientDelMatch[1])));
+    return;
+  }
 
   // Projects
   if (route === '/projects' && method === 'GET') {
@@ -746,6 +772,7 @@ async function handleApiRequest(ctx: {
         status,
         since: url.searchParams.get('since') || undefined,
         until: url.searchParams.get('until') || undefined,
+        groupByChain: url.searchParams.get('groupByChain') === 'true',
         limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : undefined,
       }),
     });
@@ -756,19 +783,26 @@ async function handleApiRequest(ctx: {
     sendJson(res, 201, hub.createHandoff(body as Parameters<HubService['createHandoff']>[0]));
     return;
   }
+  if (route === '/handoffs/cleanup-zombies' && method === 'POST') {
+    const body = await readJsonBody(req);
+    sendJson(res, 200, hub.cleanupZombieHandoffs({ dryRun: Boolean(body.dryRun) }));
+    return;
+  }
 
   const handoffRawMatch = /^\/handoffs\/([^/]+)\/raw$/.exec(route);
   if (handoffRawMatch && handoffRawMatch[1] && method === 'GET') {
-    sendJson(res, 200, { handoff: hub.getHandoffRaw(decodeURIComponent(handoffRawMatch[1])) });
+    sendJson(res, 200, { handoff: hub.getHandoffRaw(safeDecodeRouteParam(handoffRawMatch[1])) });
     return;
   }
 
   const handoffMatch = /^\/handoffs\/([^/]+)$/.exec(route);
   if (handoffMatch && handoffMatch[1]) {
-    const hId = decodeURIComponent(handoffMatch[1]);
+    const hId = safeDecodeRouteParam(handoffMatch[1]);
     if (method === 'GET') {
+      const includeChainBodies = url.searchParams.get('includeChainBodies') === 'true';
       const resH = hub.getHandoff(hId, {
         includeChain: url.searchParams.get('includeChain') === 'true',
+        includeChainBodies,
         full: url.searchParams.get('full') === 'true',
         outlineOnly: url.searchParams.get('outlineOnly') === 'true',
         startLine: url.searchParams.get('startLine') ? Number(url.searchParams.get('startLine')) : undefined,
@@ -776,11 +810,16 @@ async function handleApiRequest(ctx: {
         section: url.searchParams.get('section') || undefined,
         query: url.searchParams.get('query') || undefined,
       });
-      const assetsWithLinks = resH.assets.map((a) => {
-        const dl = hub.createSignedTransferToken({ action: 'download', assetId: a.id }, 300);
-        return { ...a, downloadUrl: `${baseUrl}/dl/${dl.token}`, downloadExpiresAt: dl.expiresAt };
-      });
-      sendJson(res, 200, { ...resH, assets: assetsWithLinks });
+      const signAssets = (list: typeof resH.assets) =>
+        list.map((a) => {
+          const dl = hub.createSignedTransferToken({ action: 'download', assetId: a.id }, 300);
+          return { ...a, downloadUrl: `${baseUrl}/dl/${dl.token}`, downloadExpiresAt: dl.expiresAt };
+        });
+      const assetsWithLinks = signAssets(resH.assets);
+      const chainWithLinks = resH.chain?.map((c) =>
+        c.assets ? { ...c, assets: signAssets(c.assets) } : c,
+      );
+      sendJson(res, 200, { ...resH, assets: assetsWithLinks, ...(chainWithLinks ? { chain: chainWithLinks } : {}) });
       return;
     }
     if (method === 'PATCH') {

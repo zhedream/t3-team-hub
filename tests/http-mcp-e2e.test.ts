@@ -440,4 +440,78 @@ describe('HTTP Server, Remote MCP, Stdio Proxy, Assets & Local Migration E2E', (
       assert.equal(stopped.stopped, true);
     }
   });
+
+  it('supports grouped handoff chains, vertical timeline chain bodies, cascade close, and zombie cleanup over HTTP', async () => {
+    hub.upsertTeam({ slug: 'web/main', projectSlugs: ['web'], defaultBranch: 'main' });
+    const h1 = hub.createHandoff({
+      type: '派活',
+      fromTeamSlug: 'web/main',
+      fromRoleKey: 'lead',
+      toTeamSlug: 'web/main',
+      toRoleKey: 'assistant',
+      title: '垂直时间线联调',
+      summary: '第1轮提交',
+      body: '第一轮正文内容',
+    });
+    const h2 = hub.createHandoff({
+      type: '审查结果',
+      parentId: h1.handoff.id,
+      fromTeamSlug: 'web/main',
+      fromRoleKey: 'assistant',
+      toTeamSlug: 'web/main',
+      toRoleKey: 'lead',
+      verdict: 'pass',
+      summary: '第2轮通过',
+      body: '第二轮审查正文',
+    });
+
+    const groupedRes = (await (
+      await fetch(`${running.url}/api/v1/handoffs?groupByChain=true&status=open,acked`, {
+        headers: { Authorization: `Bearer ${rwToken}` },
+      })
+    ).json()) as { handoffs: Array<{ id: string; chainMeta?: { rootId: string; roundCount: number; rootTitle: string } }> };
+    assert.equal(groupedRes.handoffs.length, 1);
+    assert.equal(groupedRes.handoffs[0]?.id, h2.handoff.id);
+    assert.equal(groupedRes.handoffs[0]?.chainMeta?.rootId, h1.handoff.id);
+    assert.equal(groupedRes.handoffs[0]?.chainMeta?.roundCount, 2);
+    assert.equal(groupedRes.handoffs[0]?.chainMeta?.rootTitle, '垂直时间线联调');
+
+    const chainDetail = (await (
+      await fetch(
+        `${running.url}/api/v1/handoffs/${encodeURIComponent(h2.handoff.id)}?includeChain=true&includeChainBodies=true&full=true`,
+        { headers: { Authorization: `Bearer ${rwToken}` } },
+      )
+    ).json()) as { chain: Array<{ id: string; body?: string }> };
+    assert.equal(chainDetail.chain.length, 2);
+    assert.equal(chainDetail.chain[0]?.body, '第一轮正文内容');
+    assert.equal(chainDetail.chain[1]?.body, '第二轮审查正文');
+
+    // Cascade close over HTTP
+    const closeRes = await fetch(`${running.url}/api/v1/handoffs/${encodeURIComponent(h2.handoff.id)}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${rwToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'closed', cascadeChain: true }),
+    });
+    assert.equal(closeRes.status, 200);
+    assert.equal(hub.getHandoffRaw(h1.handoff.id).status, 'closed');
+
+    // Readonly token blocked from cleanup-zombies
+    const roClean = await fetch(`${running.url}/api/v1/handoffs/cleanup-zombies`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${roToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dryRun: true }),
+    });
+    assert.equal(roClean.status, 403);
+
+    // Readwrite cleanup-zombies returns valid report
+    const rwClean = (await (
+      await fetch(`${running.url}/api/v1/handoffs/cleanup-zombies`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${rwToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dryRun: true }),
+      })
+    ).json()) as { dryRun: boolean; affectedCount: number };
+    assert.equal(rwClean.dryRun, true);
+    assert.equal(rwClean.affectedCount, 0);
+  });
 });
